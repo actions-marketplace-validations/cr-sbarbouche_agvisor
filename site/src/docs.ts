@@ -6,7 +6,8 @@ export type Block =
   | { code: string; file?: string }
   | { ul: string[] }
   | { table: string[][] } // first row is the header
-  | { note: string; warn?: boolean };
+  | { note: string; warn?: boolean }
+  | { figure: 'live-egress' | 'clocks' | 'mount' | 'audit'; caption: string };
 
 export type Page = { slug: string; group: string; title: string; blurb: string; readme: string; body: Block[] };
 
@@ -44,6 +45,84 @@ export const pages: Page[] = [
           ['`agvisor-desktop` (npm)', 'The `<agvisor-desktop>` web component that shows a GUI sandbox in a web page', '`npm install agvisor-desktop`'],
         ],
       },
+    ],
+  },
+  {
+    slug: 'whats-new',
+    group: 'Getting started',
+    title: 'What’s new',
+    blurb: 'What each release added, and what was checked on real gVisor.',
+    readme: '#readme',
+    body: [
+      { h: '0.2.0' },
+      { p: 'Sandboxes you can steer while they run: change their network rules, freeze them, show them files, and see what the agent did.' },
+      {
+        ul: [
+          '**Network rules that change live.** `sb.allow("*.pythonhosted.org")` and `sb.deny("example.com")` take effect at once, in the same sandbox. A `!host` entry in `egress=` shuts a host out and wins over every allow. `sb.egress_denied()` lists what was refused, so you know what to approve. Tunnels already open to a host you deny are closed. From a shell: `agvisor allow`, `agvisor deny`, `agvisor egress`.',
+        ],
+      },
+      { figure: 'live-egress', caption: 'The rules sit next to the proxy, out of the sandbox’s reach. `allow()` and `deny()` rewrite them and the proxy reloads at once; `egress_denied()` reads back what it refused.' },
+      {
+        ul: [
+          '**Pause and resume.** `sb.pause()` freezes every process, `sb.resume()` thaws them. It is a freeze, not a checkpoint: memory stays held. `idle_ttl` does not run out while paused, `lifetime` keeps counting.',
+          '**Renew a lifetime.** With `renewable=True`, `sb.renew(seconds)` moves the deadline later or earlier. It is opt-in: the deadline is a file inside the sandbox, so code running there can extend its own life.',
+        ],
+      },
+      { figure: 'clocks', caption: 'Pausing holds the `idle_ttl` clock, but the `lifetime` deadline is wall-clock time: a sandbox paused past it is gone when you resume. `renew()` moves the deadline.' },
+      {
+        ul: [
+          '**Show host files, read-only.** `mounts={"/data/models": "/models"}` bind-mounts a directory or a file without copying it. The sandbox can read it and never change it.',
+        ],
+      },
+      { figure: 'mount', caption: 'Nothing is copied, so a big dataset costs nothing to start, and edits on the host show up inside. Writes fail even for root in the sandbox.' },
+      {
+        ul: [
+          '**Environment variables.** `env=` on `create_sandbox`, and `env=` and `cwd=` on `exec` and `spawn`. Values never appear on a command line.',
+          '**Named Python sessions.** `sb.python(code, context="analysis")` is an interpreter of its own, with its own variables.',
+        ],
+      },
+      {
+        ul: [
+          '**An audit log for the MCP server.** `AGVISOR_LOG=/path/audit.jsonl` records every tool call the agent makes: its arguments, the sandbox, how long it took, the exit code and the result.',
+        ],
+      },
+      { figure: 'audit', caption: 'The log is written where the tool calls pass, so it shows what the agent asked for, not what a script it started then did.' },
+      {
+        ul: [
+          '**More for the MCP server.** `AGVISOR_ENV`, `AGVISOR_MOUNTS`, and a read-only `egress_blocked` tool that tells the agent what the allowlist refused. The agent cannot allow anything: only you can.',
+          '**Two examples.** Claude Code’s CLI running inside a sandbox with its API key out of reach, and an evaluation harness with one sandbox per trial.',
+        ],
+      },
+      {
+        code: 'from agvisor import create_sandbox\n\nsb = create_sandbox("python:3.12-slim", egress=["pypi.org"], lifetime=600)\nsb.exec("pip install requests")    # refused: files.pythonhosted.org isn’t on the list\nsb.egress_denied()                 # ["files.pythonhosted.org:443"]\nsb.allow("*.pythonhosted.org")     # the same sandbox, no restart\nsb.exec("pip install requests")    # works\nsb.pause()                         # frozen until sb.resume()',
+        file: 'agent.py',
+      },
+      { note: 'Checked on real gVisor (GitHub’s Ubuntu runner): each feature above has a test in CI. Not run: the Claude Code example with a real API key, and any of this over `host="ssh://..."`.' },
+      { h: '0.1.9' },
+      { p: '*November 19, 2026.* The Action is named “agvisor sandbox”, so it can be listed on the GitHub Marketplace. No change to the library, the CLI or the action’s inputs.' },
+      { h: '0.1.8' },
+      { p: '*November 19, 2026.*' },
+      {
+        ul: [
+          '**The GitHub Action.** Runs a script in a sandbox on the runner: your files in, an output directory back, an allowlist, injected keys.',
+          '**`agvisor run IMAGE -- COMMAND`.** Makes a sandbox, runs one command, removes it, exits with the command’s code.',
+          '**`ports=`.** Publishes a container port on the docker host’s loopback; `sb.port(8000)` says which.',
+          '**`sb.stats()`.** CPU, memory and process count against the limits.',
+          'The egress proxy closes a tunnel that has been quiet in both directions for 15 minutes.',
+        ],
+      },
+      { h: '0.1.7' },
+      { p: '*November 16, 2026.*' },
+      {
+        ul: [
+          '**`inject=`.** Credentials a sandbox can use but not read.',
+          '**`agvisor.aio`.** An `asyncio` interface to sandboxes.',
+          '**`Pool`.** Sandboxes kept started, so `acquire()` doesn’t wait for `docker run`.',
+          'Snapshots pause the sandbox while `/workspace` is copied; the MCP server gets `list_snapshots` and `delete_snapshot`.',
+          'A headless browser example: Playwright’s Chromium under gVisor.',
+        ],
+      },
+      { note: 'Earlier releases, with what was and wasn’t tested for each, are on [GitHub](https://github.com/cr-sbarbouche/agvisor/releases).' },
     ],
   },
   {
@@ -563,7 +642,7 @@ token = sb.desktop_token(bytes.fromhex(os.environ["AGVISOR_KEY"]), ttl=60)  # se
       { p: 'The action installs `runsc` on a GitHub-hosted `ubuntu-latest` runner, copies the job’s files into `/workspace`, runs your script there and fails the step with the script’s exit code.' },
       {
         code: `- uses: actions/checkout@v7
-- uses: cr-sbarbouche/agvisor@v0.1.9
+- uses: cr-sbarbouche/agvisor@v0.2.0
   env:
     ANTHROPIC_KEY: \${{ secrets.ANTHROPIC_API_KEY }}
   with:
@@ -598,12 +677,12 @@ token = sb.desktop_token(bytes.fromhex(os.environ["AGVISOR_KEY"]), ttl=60)  # se
     runs-on: [self-hosted, gvisor]
     steps:
       - uses: actions/checkout@v7
-      - uses: cr-sbarbouche/agvisor@v0.1.9
+      - uses: cr-sbarbouche/agvisor@v0.2.0
         with: {image: "python:3.12-slim", run: "python agent.py"}`,
         file: '.github/workflows/agent.yml',
       },
       { p: 'Or drive the machine over ssh from a disposable runner with `host:`, so only the sandbox runs on your VM:' },
-      { code: '- uses: cr-sbarbouche/agvisor@v0.1.9\n  with: {host: "ssh://ci@vm.example.com", image: "python:3.12-slim", run: "python agent.py"}', file: '.github/workflows/agent.yml' },
+      { code: '- uses: cr-sbarbouche/agvisor@v0.2.0\n  with: {host: "ssh://ci@vm.example.com", image: "python:3.12-slim", run: "python agent.py"}', file: '.github/workflows/agent.yml' },
       { note: 'Whoever holds that ssh key can run docker on the VM, which is root there. Give it a VM of its own and a key used for nothing else, and keep ssh off the open internet. On a persistent self-hosted runner, don’t take pull requests from forks.', warn: true },
     ],
   },
