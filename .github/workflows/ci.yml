@@ -40,6 +40,7 @@ jobs:
             gateway/package-lock.json
       - run: uv sync --locked --extra web # --locked: fail if uv.lock is out of date with pyproject.toml
       - run: uv run python tests/test_args.py
+      - run: uv run --locked --extra mcp python tests/test_mcp_audit.py # AGVISOR_LOG through the real mcp library, fake sandbox: no docker
       - run: npm ci --ignore-scripts # no dependency install scripts
         working-directory: web
       - run: npm ci --ignore-scripts

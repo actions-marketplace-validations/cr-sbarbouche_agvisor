@@ -353,6 +353,7 @@ Settings are environment variables, so the agent can't pick its own image, netwo
 | `AGVISOR_PORTS` | unset. Comma-separated container ports to reach from your machine, e.g. `8000,3000` ([`ports=`](#reaching-a-server-inside)); adds a `port(container_port)` tool that returns the address. Needs `AGVISOR_NETWORK=bridge` or `isolated`, without `AGVISOR_EGRESS` / `AGVISOR_INJECT` |
 | `AGVISOR_ENV` | unset. Environment variables for the sandbox as JSON: `{"MODE": "ci"}` ([`env=`](#use)). The sandbox holds them: for a credential it should only use, `AGVISOR_INJECT` |
 | `AGVISOR_MOUNTS` | unset. `HOST_DIR:/DEST[,HOST_DIR:/DEST...]`: directories of the docker host shown to the sandbox read-only, e.g. `/data/models:/models` ([`mounts=`](#showing-a-host-directory-read-only)). Nothing is copied, and the agent can't change them |
+| `AGVISOR_LOG` | unset. A file that gets one JSON line for every tool call the agent makes, see [Audit log](#audit-log) |
 | `AGVISOR_IMAGE` | `ubuntu:24.04` |
 | `AGVISOR_CPUS` / `AGVISOR_MEMORY` | `2` / `2g` |
 | `AGVISOR_IDLE_TTL` / `AGVISOR_LIFETIME` | `600` / `3600` seconds |
@@ -363,6 +364,20 @@ Settings are environment variables, so the agent can't pick its own image, netwo
 By default the sandbox is anonymous: no `/workspace` volume, so nothing is shared between projects, and the sandbox can't see your files (the agent writes code in with `write_file`).
 
 With `AGVISOR_NAME=my-project` the agent also gets `snapshot(tag)`, `restore(tag)`, `list_snapshots()` and `delete_snapshot(tag)`: copies of `/workspace` it can save and roll back to, e.g. before a risky `pip install` (no tag means `checkpoint`). `reset()` then keeps `/workspace` (use `restore()` to roll that back). Mind the cost: `/workspace` is a volume with no size cap, shared by every server process that uses that name, and each snapshot is a full copy of it, up to `AGVISOR_SNAPSHOTS` of them (a fourth is refused until the agent deletes one). Claude Code:
+
+### Audit log
+
+`AGVISOR_LOG=/path/audit.jsonl` appends one JSON line per tool call: what the agent asked, what came back, how long it took.
+
+```json
+{"time": "2026-11-29T10:12:03.482+00:00", "tool": "run", "args": {"command": "pip install requests", "timeout": 120}, "sandbox": "agvisor-3f9a1c2e", "seconds": 4.213, "exit": 1, "result": "ERROR: ... 403 Forbidden\n[exit 1]"}
+```
+
+- Also one `{"event": "server_start", ...}` when the server starts, with what it was configured with (image, network or egress hosts, mounts, limits, the tools it offers: **no secret values**, only the names of the `AGVISOR_ENV` variables and the hosts of `AGVISOR_INJECT`), and one `sandbox_created` each time it makes a sandbox.
+- Arguments are cut at 2000 characters and results at 300 (the agent still gets the whole answer); `exit` is the command's exit code when the output ends in one; a call that raised has `error` instead of `result`. Every argument is recorded, defaults included.
+- The file is created readable by you alone, appended to and never rotated (rotate it with `logrotate`: the server opens it for each line). Several servers can share one file: each line is a single write. A log that can't be written is reported once on stderr and never fails the agent's call; a path that can't be written at all stops the server at start.
+- It records the agent's *tool calls*, not what the code did inside: a script that makes a hundred requests is one `run`. For the network, see `egress_blocked` and the proxy's `docker logs`. It holds what the agent typed, secrets it wrote into a command included.
+- `tests/test_mcp_audit.py` runs this through the real mcp library with no docker; `tests/test_mcp_stdio.py` checks it from a real server on real gVisor.
 
 ```sh
 claude mcp add agvisor -e AGVISOR_HOST=ssh://user@my-vm -- uvx --from 'agvisor[mcp]' agvisor-mcp
