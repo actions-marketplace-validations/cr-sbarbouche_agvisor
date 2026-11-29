@@ -55,7 +55,7 @@ export const pages: Page[] = [
     readme: '#readme',
     body: [
       { h: '0.2.0' },
-      { p: 'Sandboxes you can steer while they run: change their network rules, freeze them, show them files, and see what the agent did.' },
+      { p: '*November 29, 2026.* Sandboxes you can steer while they run: change their network rules, freeze them, show them files, and see what the agent did.' },
       {
         ul: [
           '**Network rules that change live.** `sb.allow("*.pythonhosted.org")` and `sb.deny("example.com")` take effect at once, in the same sandbox. A `!host` entry in `egress=` shuts a host out and wins over every allow. `sb.egress_denied()` lists what was refused, so you know what to approve. Tunnels already open to a host you deny are closed. From a shell: `agvisor allow`, `agvisor deny`, `agvisor egress`.',
