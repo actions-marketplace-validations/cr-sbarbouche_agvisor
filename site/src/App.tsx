@@ -6,7 +6,7 @@ import logo from './assets/logo.jpeg';
 import introVideo from './assets/intro.mp4';
 import videoPoster from './assets/video-poster.jpg';
 import { groups, pages, repository, type Block } from './docs';
-import { CiMerge, FigureDefs, HeroScene, Lifecycle, NetworkIsolation, OrbitMap, SnapshotSplit, WorkspaceFlow } from './figures';
+import { AuditFlow, CiMerge, FigureDefs, HeroScene, Lifecycle, LifetimeClocks, LiveEgress, NetworkIsolation, OrbitMap, ReadOnlyMount, SnapshotSplit, WorkspaceFlow } from './figures';
 
 const linkedinPost = 'https://www.linkedin.com/feed/update/urn:li:activity:7524033443815641088/';
 const author = 'https://github.com/cr-sbarbouche';
@@ -295,6 +295,9 @@ function Home({ section }: { section?: string }) {
         <div className="hero-inner">
           <div>
             <div className="reveal"><span className="pill"><i /> Python · Docker · gVisor</span></div>
+            <div className="reveal d1" style={{ marginTop: 12 }}>
+              <Link className="pill" href="/docs/whats-new" data-testid="link-whats-new"><b>New</b> 0.2.0: change a sandbox’s network rules while it runs <ArrowRight size={13} aria-hidden="true" /></Link>
+            </div>
             <h1 id="hero-title" className="reveal d1">Run agent code in<br /><em>bounded sandboxes.</em></h1>
             <p className="reveal d2">
               Agvisor is a small Python library for creating and managing Docker-backed sandboxes, using gVisor’s runsc runtime. It also ships an MCP server and an agent skill for Claude Code, VS Code and OpenCode.
@@ -507,7 +510,19 @@ function Home({ section }: { section?: string }) {
   );
 }
 
+const docFigures = { 'live-egress': LiveEgress, clocks: LifetimeClocks, mount: ReadOnlyMount, audit: AuditFlow };
+
 function Doc({ block }: { block: Block }) {
+  if ('figure' in block) {
+    const Figure = docFigures[block.figure];
+    return (
+      <figure className="doc-fig">
+        <div className="fig-card"><div className="fig"><Figure /></div></div>
+        <div className="fig-hint" aria-hidden="true">Swipe sideways to see all of it →</div>
+        <figcaption>{inline(block.caption)}</figcaption>
+      </figure>
+    );
+  }
   if ('p' in block) return <p>{inline(block.p)}</p>;
   if ('h' in block) return <h2>{inline(block.h)}</h2>;
   if ('code' in block) return <Code code={block.code} file={block.file} />;
