@@ -51,23 +51,36 @@ with create_sandbox(image, host=host, network="none", hardened=True) as sb:
     assert int(hard["cap"]["CapBnd"], 16) == 0 and int(hard["cap"]["CapEff"], 16) == 0, hard  # no capability left
     print("hardened: ", hard)
 
-    # 2. and it still works: shell, files, python, jobs, stats
-    assert sb.exec("echo hi").stdout == "hi\n"
-    assert sb.python("print(6 * 7)").stdout.strip() == "42"
-    sb.put("/tmp/in.bin", b"\x00\xffdata")
-    assert sb.get("/tmp/in.bin") == b"\x00\xffdata"
-    with tempfile.TemporaryDirectory() as d:
-        Path(d, "a.txt").write_text("a")
-        sb.put_dir(d, "/tmp/dir")
-        assert sb.exec("cat /tmp/dir/a.txt").stdout == "a"
-        sb.exec("mkdir -p /tmp/out && echo b > /tmp/out/b.txt")
-        sb.get_dir("/tmp/out", os.path.join(d, "out"))
-        assert Path(d, "out", "b.txt").read_text() == "b\n"
-    job = sb.spawn("echo from-a-job")
-    assert job.wait(timeout=30) == 0 and b"from-a-job" in job.read()
-    assert sb.stats()["pids"] > 0
-    r = sb.exec("pip --version && python3 -m venv /tmp/v && /tmp/v/bin/pip --version", timeout=120)  # tools that write files as root
-    assert r.returncode == 0, (r.stdout, r.stderr)
+    # 2. and it still works. Every check runs, so one failure shows all the others too
+    def check(label, fn):
+        try:
+            return None if fn() else f"{label}: wrong result"
+        except Exception as e:
+            return f"{label}: {type(e).__name__}: {e}"
+
+    def put_get():
+        sb.put("/tmp/in.bin", b"\x00\xffdata")
+        return sb.get("/tmp/in.bin") == b"\x00\xffdata"
+
+    def dirs():
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "a.txt").write_text("a")
+            sb.put_dir(d, "/tmp/dir")
+            sb.exec("mkdir -p /tmp/out && echo b > /tmp/out/b.txt")
+            sb.get_dir("/tmp/out", os.path.join(d, "out"))
+            return sb.exec("cat /tmp/dir/a.txt").stdout == "a" and Path(d, "out", "b.txt").read_text() == "b\n"
+
+    def job():
+        j = sb.spawn("echo from-a-job")
+        return j.wait(timeout=30) == 0 and b"from-a-job" in j.read()
+
+    problems = [check("shell", lambda: sb.exec("echo hi").stdout == "hi\n"),
+                check("python", lambda: sb.python("print(6 * 7)").stdout.split()[-1] == "42"),  # the first call says "[new python session ...]"
+                check("put/get", put_get), check("put_dir/get_dir", dirs), check("spawn", job),
+                check("stats", lambda: sb.stats()["pids"] > 0),
+                check("pip and venv", lambda: sb.exec("pip --version && python3 -m venv /tmp/v && /tmp/v/bin/pip --version", timeout=120).returncode == 0)]
+    problems = [p for p in problems if p]
+    assert not problems, problems
     print("hardened sandbox: shell, python, put/get, put_dir/get_dir, jobs, stats, pip and venv all work")
 
 # 3. a named one: its files, snapshots and restore, under the same flags
