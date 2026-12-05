@@ -6,6 +6,8 @@ AGVISOR_CPUS (2), AGVISOR_MEMORY (2g), AGVISOR_IDLE_TTL (600 s), AGVISOR_LIFETIM
 AGVISOR_EGRESS (unset): comma-separated hosts the sandbox may reach (create_sandbox(egress=)), e.g.
 "pypi.org,files.pythonhosted.org"; it replaces AGVISOR_NETWORK. A `!host` entry shuts one out ("*.example.com,!admin.example.com").
 The agent can read what was refused (egress_blocked), and you can allow it while it runs: `agvisor allow NAME host`.
+"*" lets every public host through and logs it: a session in that mode ends with `agvisor egress NAME --seen`, the list for AGVISOR_EGRESS.
+AGVISOR_HARDENED (unset): 1 -> create_sandbox(hardened=True): no Linux capability, and none can be gained (no apt-get, no chown to another user).
 AGVISOR_INJECT (unset): credentials the sandbox can use but never sees, JSON like
 {"api.example.com": {"Authorization": "Bearer sk-..."}} (create_sandbox(inject=); needs agvisor[inject]); those hosts are
 reachable, and it replaces AGVISOR_NETWORK like AGVISOR_EGRESS does.
@@ -125,7 +127,11 @@ def _config():
             "inject_hosts": sorted(inject) if inject else None, "env_names": sorted(env) if env else None,
             "mounts": mounts, "put_dir": _env("PUT_DIR"), "ports": _ports(), "name": _env("NAME"),
             "cpus": float(_env("CPUS", 2)), "memory": _env("MEMORY", "2g"), "idle_ttl": int(_env("IDLE_TTL", 600)),
-            "lifetime": int(_env("LIFETIME", 3600)), "pid": os.getpid()}
+            "lifetime": int(_env("LIFETIME", 3600)), "hardened": _hardened(), "pid": os.getpid()}
+
+
+def _hardened():
+    return _env("HARDENED", "0").lower() not in ("0", "false", "no")
 
 
 def _t(sb, seconds):  # exec() refuses a timeout that could outlive the idle watchdog: keep it 7 s under
@@ -227,7 +233,7 @@ def _get():
                 _env("IMAGE"), host=_env("HOST"), name=_env("NAME"),
                 **(net or {"network": _env("NETWORK", "none")}), ports=_ports(), env=_envvars(), mounts=_mounts(),
                 limits=Limits(cpus=float(_env("CPUS", 2)), memory=_env("MEMORY", "2g")),
-                idle_ttl=int(_env("IDLE_TTL", 600)), lifetime=int(_env("LIFETIME", 3600)))
+                idle_ttl=int(_env("IDLE_TTL", 600)), lifetime=int(_env("LIFETIME", 3600)), hardened=_hardened())
             try:
                 put = _put()
                 if put and sb.exec(f"[ -e {shlex.quote(put[1])} ]", timeout=_t(sb, 30), on_output=lambda _: None).returncode:

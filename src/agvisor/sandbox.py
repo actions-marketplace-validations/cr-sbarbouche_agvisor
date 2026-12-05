@@ -2,6 +2,7 @@ import base64
 import codecs
 import collections
 import contextlib
+import copy
 import io
 import json
 import math
@@ -225,7 +226,7 @@ class Sandbox:
 
     def __init__(self, image=None, *, gui=False, limits=Limits(), network="bridge", lifetime=None,
                  idle_ttl=None, name=None, owner=None, host=None, runtime="runsc", egress=None, inject=None, ports=None,
-                 env=None, renewable=False, mounts=None):
+                 env=None, renewable=False, mounts=None, hardened=False):
         self.gui, self.limits, self.network, self.lifetime, self.host = gui, limits, network, lifetime, host
         self.idle_ttl, self.runtime = idle_ttl, runtime
         # strict like `name`: it ends up in --runtime=. And never plain runc for a gui: it is run --privileged
@@ -241,6 +242,9 @@ class Sandbox:
         if renewable and not lifetime:
             raise ValueError("renewable=True needs lifetime=: it is the lifetime that renew() moves")
         self.renewable = renewable
+        if hardened and gui:
+            raise ValueError("hardened=True is for headless sandboxes: a desktop is run --privileged")
+        self.hardened = hardened
         # strict: `name` ends up in --name and --volume, where a ',' or ':' would inject mount options
         if name is not None and not re.fullmatch(_ID, name):
             raise ValueError(f"invalid name {name!r}: letters, digits, '_', '.', '-' only (max 63)")
@@ -316,6 +320,8 @@ class Sandbox:
         if self.lifetime or self.idle_ttl:  # PID 1 ends on its own: the container exits, then --rm deletes it, even if we crash
             a.append("--rm")
         a.append("--label=agvisor=1")  # what list_sandboxes() finds
+        if self.hardened:  # no capability at all (root can't chown, setuid or bind below 1024), and no way to gain one
+            a += ["--cap-drop=ALL", "--security-opt=no-new-privileges"]
         if self.owner:
             a.append(f"--label=agvisor.owner={self.owner}")
         if self.persistent:
@@ -806,12 +812,27 @@ class Sandbox:
         rules = self.egress_rules()
         allow, deny = egress_proxy.parse_policy(rules)
         refused = {}
-        for line in self._docker("logs", self._proxy).stdout.splitlines():
-            kind, _, rest = line.partition(" ")
-            host, _, port = rest.partition(" ")
-            if kind == "deny" and port.isdigit() and not egress_proxy.check(allow, deny, host, int(port)):
+        for kind, host, port in self._egress_log():
+            if kind == "deny" and not egress_proxy.check(allow, deny, host, port):
                 refused[f"{host}:{port}"] = None  # a dict: unique, in first-seen order
         return list(refused)
+
+    def _egress_log(self):
+        """(kind, host, port) of every connection the proxy logged: "allow", "deny", or "fail" (let through, then it could not connect)."""
+        if not self._has_egress:
+            raise ValueError(f"{self.name} has no egress allowlist: create it with egress=[...]")
+        for line in self._docker("logs", self._proxy).stdout.splitlines():
+            kind, host, port = (line.split(" ", 3) + ["", ""])[:3]
+            if kind in ("allow", "deny", "fail") and port.isdigit():
+                yield kind, host, int(port)
+
+    def egress_seen(self):
+        """Where the sandbox connected to, or tried to and could not reach, as "host:port" in the order it first did, whatever
+        the rules say now. Not what was refused (that is egress_denied()). With egress=["*"] it is the list to give egress= for
+        the same code under an allowlist: run it open, read this, run it again with `egress=sb.egress_seen()`. One entry per
+        port, and exactly the names it used (no wildcards). Reads the proxy's log (one line per connection). SandboxGone if the proxy is gone."""
+        self.egress_rules()  # SandboxGone if the proxy is gone (and ValueError without egress=)
+        return list(dict.fromkeys(f"{host}:{port}" for kind, host, port in self._egress_log() if kind != "deny"))
 
     def _unpause(self, check=True):
         self._docker("unpause", self.name, check=check)
@@ -890,6 +911,31 @@ class Sandbox:
         self._copy(snap, self.name)
         return self.start()
 
+    def fork(self, tag, *, name=None):
+        """A new, started sandbox whose /workspace begins as snapshot `tag` of this one, with this one's image, limits, network,
+        egress, env, mounts and owner: run N attempts from the same starting point, keep the best. This sandbox is not touched
+        (it need not even be running), and the fork is its own named sandbox: stop() keeps its files, delete() erases them, and
+        delete() of the parent does not. `name` (default: this name plus a random suffix) must be new: ValueError if a sandbox of
+        that name exists, or the snapshot doesn't. Costs a copy of the snapshot's disk. The copy is the same one restore() makes."""
+        snap = self._snap_volume(tag)
+        if self._docker("volume", "inspect", snap, check=False).returncode:
+            raise ValueError(f"no snapshot {tag!r} of {self.name}")
+        self._claim_volume()
+        name = name or f"{self.name.removeprefix('agvisor-')[:44]}-f{uuid.uuid4().hex[:6]}"
+        if not re.fullmatch(_ID, name):
+            raise ValueError(f"invalid name {name!r}: letters, digits, '_', '.', '-' only (max 63)")
+        child = copy.copy(self)
+        child.name, child._running, child._paused, child._ca = f"agvisor-{name}", False, False, None
+        if child._docker("volume", "inspect", child.name, check=False).returncode == 0:  # _copy erases what is in the target
+            raise ValueError(f"a sandbox named {name!r} exists: fork() makes new ones")
+        try:
+            child._claim_volume()
+            child._copy(snap, child.name)
+            return child.start()
+        except BaseException:
+            child.delete()  # the volume is ours: nothing of anyone else's can be in it
+            raise
+
     def __enter__(self):
         return self.start()
 
@@ -947,6 +993,7 @@ def create_sandbox(
     env: dict[str, str] | None = None,
     renewable: bool = False,
     mounts: dict[str, str] | None = None,
+    hardened: bool = False,
 ) -> Sandbox:
     """Create and start a gVisor sandbox. Use `with create_sandbox(...) as sb:` or call sb.stop() yourself.
 
@@ -982,6 +1029,8 @@ def create_sandbox(
               gVisor docker's DNS doesn't work. Don't pass network=. Headless only; fixed at creation, like limits.
               `!entry` shuts a host out and wins over every allow ("*.example.com", "!admin.example.com"; its port
               defaults to every port). sb.allow() / sb.deny() change the rules later, sb.egress_denied() lists what was refused.
+              `*` lets every name and public address through (ports 80 and 443): an open network with a record, not an
+              allowlist. Run code under egress=["*"], then sb.egress_seen() is the allowlist it needs.
     inject   Credentials the sandbox can use but never holds: {"api.example.com": {"Authorization": "Bearer sk-..."}}. The
               egress proxy ends the sandbox's HTTPS to that host (a certificate authority made for this sandbox, which it
               trusts, and whose key is dropped at once), sets those headers on every request, and sends it on over TLS of
@@ -1005,6 +1054,9 @@ def create_sandbox(
               the path is on that machine. Absolute paths; a source that doesn't exist is an error. Not `/`, not /proc, /sys,
               /dev, /run or a socket. Links inside the directory resolve in the sandbox's own filesystem, so one that points
               at /etc/passwd shows the sandbox's file, not the host's. Fixed at creation. Use put_dir() for a copy it may edit.
+    hardened  True -> every Linux capability is dropped and none can be gained (--cap-drop=ALL, no-new-privileges), on top of
+              gVisor: root inside can't chown, switch user (so no apt-get), or bind a port below 1024; python, pip, node, git
+              and files work as before. Headless only. Fixed at creation.
     runtime  The docker runtime, default "runsc". Name a second one (e.g. "runsc-gui", same runsc plus the GUI
               flags) to keep the strict one for headless sandboxes. Must be a gVisor runtime: plain runc is
               refused for gui, which runs --privileged.
@@ -1021,4 +1073,4 @@ def create_sandbox(
               "ssh://user@host" -> docker on a remote VM/server, e.g. an EC2 or Azure VM.
     """
     return Sandbox(image, gui=gui, limits=limits, network=network, lifetime=lifetime, idle_ttl=idle_ttl,
-                   name=name, owner=owner, host=host, runtime=runtime, egress=egress, inject=inject, ports=ports, env=env, renewable=renewable, mounts=mounts).start()
+                   name=name, owner=owner, host=host, runtime=runtime, egress=egress, inject=inject, ports=ports, env=env, renewable=renewable, mounts=mounts, hardened=hardened).start()

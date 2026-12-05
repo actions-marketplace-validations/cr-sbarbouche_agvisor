@@ -6,6 +6,8 @@ Environment: AGVISOR_ALLOW (comma-separated entries), AGVISOR_TOKEN (the proxy p
 Entry grammar, `host[:port]`: port defaults to 80 and 443, `*` = any port.
   example.com      exactly that name         *.example.com   its subdomains, not example.com itself
   1.2.3.4          an IPv4 address           10.0.0.0/24     an IPv4 network
+  *                every name and every public address (ports 80 and 443; `*:*` any port): an open network that is
+                   logged, and still shut to private addresses. `!*` is not an entry.
 A name only gets through if it resolves to public addresses: a name is not a way to reach 10.x, the host or the cloud
 metadata endpoint. Reaching a private address takes an entry that says so (an IP or a network).
 `!entry` is a deny: it wins over every allow, and its port defaults to any (`!admin.example.com` shuts out all of it).
@@ -45,14 +47,17 @@ _NOT_INJECTED = {"host", "content-length", "transfer-encoding", "connection", "k
 
 
 def parse_rules(entries):
-    """[(kind, value, ports)]: kind "net" (value an ip_network) or "name"; ports a tuple, or None for any port."""
+    """[(kind, value, ports)]: kind "net" (value an ip_network), "name", or "any" (value None: the entry `*`); ports a tuple,
+    or None for any port."""
     rules = []
     for e in entries:
         host, sep, port = e.lower().partition(":")
         if sep and port != "*" and not (re.fullmatch(r"[0-9]{1,5}", port) and 0 < int(port) < 65536):
             raise ValueError(f"invalid egress entry {e!r}: bad port")
         ports = None if port == "*" else (int(port),) if sep else (80, 443)
-        if re.fullmatch(r"[0-9./]+", host):
+        if host == "*":
+            rules.append(("any", None, ports))
+        elif re.fullmatch(r"[0-9./]+", host):
             try:
                 rules.append(("net", ipaddress.ip_network(host, strict=False), ports))
             except ValueError:
@@ -73,6 +78,8 @@ def parse_policy(entries):
             allow += parse_rules([e])
             continue
         (kind, value, ports), = parse_rules([e[1:]])
+        if kind == "any":
+            raise ValueError(f"invalid egress entry {e!r}: nothing to shut out; leave the entry out")
         deny.append((kind, value, ports if ":" in e else None))
     return allow, deny
 
@@ -110,7 +117,12 @@ def match(rules, host, port):
     for kind, val, ports in rules:
         if ports is not None and port not in ports:
             continue
-        if ip is not None:
+        if kind == "any":  # `*`: any name (_dial refuses one that resolves to a private address) and any public address
+            if ip is None:
+                return "name"
+            if _public(host):
+                return "net"
+        elif ip is not None:
             if kind == "net" and ip in val:  # an address of the other IP version is never "in"
                 return "net"
         elif kind == "name" and (host == val or val.startswith("*.") and host.endswith(val[1:])):

@@ -25,6 +25,12 @@ inputs:
       Credentials the script can use but never holds, one per line as HOST:HEADER=ENVVAR. The value is $ENVVAR of the
       calling step (put the secret in that step's `env:`); the proxy adds the header to HTTPS requests to HOST.
     default: ""
+  learn:
+    description: "true = open network (public hosts only, logged); when the script ends the log prints the hosts it reached, as an `egress` list to paste in. Not with `egress`"
+    default: "false"
+  hardened:
+    description: "true = drop every Linux capability and forbid gaining one: root inside can't chown to another user, switch user (no apt-get) or bind below 1024"
+    default: "false"
   host:
     description: "Docker host to run the sandbox on instead of this machine, e.g. ssh://ci@vm (the ssh key is set up by an earlier step)"
     default: ""
@@ -76,6 +82,8 @@ runs:
         OUTPUT: ${{ inputs.output }}
         EGRESS: ${{ inputs.egress }}
         INJECT: ${{ inputs.inject }}
+        LEARN: ${{ inputs.learn }}
+        HARDENED: ${{ inputs.hardened }}
         CPUS: ${{ inputs.cpus }}
         MEMORY: ${{ inputs.memory }}
         TIMEOUT: ${{ inputs.timeout }}
@@ -83,6 +91,8 @@ runs:
         args=(--cpus "$CPUS" --memory "$MEMORY" --timeout "$TIMEOUT")
         while IFS= read -r l; do [ -n "$l" ] && args+=(--egress "$l"); done <<< "$EGRESS"
         while IFS= read -r l; do [ -n "$l" ] && args+=(--inject "$l"); done <<< "$INJECT"
+        [ "$LEARN" = true ] && args+=(--learn)
+        [ "$HARDENED" = true ] && args+=(--hardened)
         [ -n "$HOST" ] && args+=(--host "$HOST")
         [ -n "$WORKSPACE" ] && args+=(--put "$WORKSPACE:/workspace")
         [ -n "$OUTPUT" ] && args+=(--get "$OUTPUT:agvisor-out")
