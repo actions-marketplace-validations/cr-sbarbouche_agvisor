@@ -1,10 +1,12 @@
 import { Fragment, useEffect, useState, type ReactNode } from 'react';
 import { Link, Route, Router, Switch, useLocation } from 'wouter';
 import { useHashLocation } from 'wouter/use-hash-location';
-import { ArrowRight, ArrowUpRight, Check, ChevronDown, Code2, Copy, Github, Linkedin, SquareTerminal, Terminal } from 'lucide-react';
+import { ArrowRight, ArrowUpRight, ChevronDown, Code2, Github, Linkedin, SquareTerminal, Terminal } from 'lucide-react';
 import logo from './assets/logo.jpeg';
 import introVideo from './assets/intro.mp4';
 import videoPoster from './assets/video-poster.jpg';
+import { Code } from './code';
+import { Demo } from './Demo';
 import { groups, pages, repository, type Block } from './docs';
 import { AuditFlow, CiMerge, FigureDefs, HeroScene, Lifecycle, LifetimeClocks, LiveEgress, NetworkIsolation, OrbitMap, ReadOnlyMount, SnapshotSplit, WorkspaceFlow } from './figures';
 
@@ -22,42 +24,6 @@ function inline(s: string): ReactNode[] {
     if (link) return <a key={i} href={link[2]} target="_blank" rel="noreferrer">{link[1]}</a>;
     return t;
   });
-}
-
-// ponytail: no syntax highlighter. "$ " lines are commands, "#" and "//" lines are notes. Add shiki if that stops being enough.
-function Code({ code, file, tabs }: { code: string; file?: string; tabs?: ReactNode }) {
-  const [copied, setCopied] = useState(false);
-  let cont = false;
-  const lines = code.split('\n').map((text) => {
-    const prompt = text.startsWith('$ ');
-    const cmd = prompt || cont;
-    cont = cmd && text.trimEnd().endsWith('\\');
-    return { text, prompt, cmd, note: !cmd && /^\s*(#|\/\/|<!--)/.test(text) };
-  });
-  const copy = () =>
-    navigator.clipboard?.writeText(code.replace(/^\$ /gm, '')).then(() => {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
-    });
-  return (
-    <div className="code">
-      <div className="code-top">
-        {tabs ?? (file && <span>{file}</span>)}
-        <button type="button" className="copy" onClick={copy} aria-label="Copy code">
-          {copied ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
-          {copied ? 'Copied' : 'Copy'}
-        </button>
-      </div>
-      <pre>
-        {lines.map((l, i) => (
-          <span key={i}>
-            {l.prompt && <span className="c-prompt">$ </span>}
-            <span className={l.cmd ? 'c-cmd' : l.note ? 'c-note' : undefined}>{l.prompt ? l.text.slice(2) : l.text}</span>
-          </span>
-        ))}
-      </pre>
-    </div>
-  );
 }
 
 type Tab = { id: string; label: string; code: string };
@@ -186,6 +152,7 @@ function Header() {
           <div className="menu">
             <button type="button" aria-haspopup="true">Product <ChevronDown size={15} aria-hidden="true" /></button>
             <div className="pop">
+              <Link href="/demo" data-testid="link-demo">Demo</Link>
               <Link href="/features" data-testid="link-features">Features</Link>
               <Link href="/library">Library</Link>
               <Link href="/agents" data-testid="link-agents">For agents</Link>
@@ -310,6 +277,8 @@ function Home({ section }: { section?: string }) {
           <div className="reveal d3" id="quickstart"><CodeTabs tabs={start} name="start" /></div>
         </div>
       </section>
+
+      <Demo />
 
       <section className="fade" id="features" aria-labelledby="features-title">
         <div className="wrap">
