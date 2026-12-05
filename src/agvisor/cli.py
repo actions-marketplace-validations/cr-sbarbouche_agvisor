@@ -44,7 +44,9 @@ def main(argv=None):
         v.add_argument("entries", nargs="+", help="host, *.host, an IPv4 address or network, each with an optional :port")
     eg = sub.add_parser("egress", parents=[common], help="the rules of a running egress= sandbox, one per line (a leading ! is a deny)")
     eg.add_argument("name")
-    eg.add_argument("--denied", action="store_true", help="instead: what it tried to reach and was refused, as host:port")
+    which = eg.add_mutually_exclusive_group()
+    which.add_argument("--denied", action="store_true", help="instead: what it tried to reach and was refused, as host:port")
+    which.add_argument("--seen", action="store_true", help="instead: where it connected to, as host:port: an allowlist for the same code")
     sub.add_parser("pause", parents=[common], help="freeze a running sandbox (no CPU; memory stays held) until `resume`").add_argument("name")
     sub.add_parser("resume", parents=[common], help="unfreeze a paused sandbox").add_argument("name")
     rn = sub.add_parser("renew", parents=[common], help="make a renewable sandbox expire SECONDS from now (create_sandbox(lifetime=, renewable=True))")
@@ -61,6 +63,9 @@ def main(argv=None):
     r.add_argument("--env", action="append", default=[], metavar="NAME[=VALUE]",
                    help="a variable for the sandbox, repeatable; without =VALUE it is taken from your own environment")
     r.add_argument("--egress", action="append", default=[], metavar="HOST", help="allowlist entry, repeatable; none = open network")
+    r.add_argument("--learn", action="store_true",
+                   help="egress=['*'] (open to public hosts, logged), then print the hosts the command reached as host:port: the --egress list for next time")
+    r.add_argument("--hardened", action="store_true", help="drop every Linux capability and forbid gaining one (no apt-get, no chown to another user)")
     r.add_argument("--inject", action="append", default=[], metavar="HOST:HEADER=ENVVAR",
                    help="send HEADER to HOST with the value of $ENVVAR, which the sandbox never sees; repeatable")
     r.add_argument("--put", action="append", default=[], metavar="LOCAL:REMOTE", help="copy a local directory in before the command")
@@ -111,7 +116,7 @@ def main(argv=None):
         elif a.cmd in ("allow", "deny"):
             getattr(sb, a.cmd)(*a.entries)
         elif a.cmd == "egress":
-            print(*(sb.egress_denied() if a.denied else sb.egress_rules()), sep="\n")
+            print(*(sb.egress_denied() if a.denied else sb.egress_seen() if a.seen else sb.egress_rules()), sep="\n")
             return 0
         elif a.cmd == "pause":
             sb.pause()
@@ -142,6 +147,8 @@ def _env_args(p, specs):
 
 
 def _run(p, a):
+    if a.learn and a.egress:
+        p.error("--learn is an egress rule of its own (*): don't combine it with --egress")
     mounts = {}
     for spec in a.mount:
         host, _, dest = spec.rpartition(":")
@@ -160,8 +167,8 @@ def _run(p, a):
     try:
         # lifetime: if this process is killed (a cancelled job) the sandbox still removes itself, on a VM that outlives the job
         with create_sandbox(a.image, host=a.host, limits=Limits(cpus=a.cpus, memory=a.memory, pids=a.pids),
-                            egress=a.egress or None, inject=inject or None, env=_env_args(p, a.env) or None,
-                            mounts=mounts or None, lifetime=a.timeout + 300) as sb:
+                            egress=["*"] if a.learn else a.egress or None, inject=inject or None, env=_env_args(p, a.env) or None,
+                            mounts=mounts or None, lifetime=a.timeout + 300, hardened=a.hardened) as sb:
             for spec in a.put:
                 local, _, remote = spec.rpartition(":")
                 sb.put_dir(local, remote)
@@ -172,6 +179,9 @@ def _run(p, a):
                     sb.get_dir(remote, local)
                 except (SandboxGone, RuntimeError, ValueError, OSError, tarfile.TarError) as e:
                     print(f"agvisor: could not copy {remote} out: {e}", file=sys.stderr)
+            if a.learn:  # what to give --egress next time
+                seen = sb.egress_seen()
+                print(f"agvisor: the command reached {len(seen)} host(s); as an allowlist:" if seen else "agvisor: the command reached no host", *seen, sep="\n", file=sys.stderr)
             return rc
     except (SandboxGone, RuntimeError, ValueError, OSError, tarfile.TarError) as e:
         p.error(str(e))

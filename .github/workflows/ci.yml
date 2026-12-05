@@ -228,3 +228,19 @@ jobs:
             PY
             mkdir -p out && echo ok > out/r.txt
       - run: test "$(cat agvisor-out/r.txt)" = ok # the output directory came back
+      - uses: ./ # learn: the log ends with what the script reached; hardened: no capability left
+        with:
+          image: python:3.12-slim
+          learn: "true"
+          hardened: "true"
+          run: |
+            pip install --quiet --target /tmp/t six
+            python - <<'PY'
+            import os
+            try:
+                os.chown("/tmp", 1000, 1000)
+            except PermissionError:
+                pass
+            else:
+                raise SystemExit("hardened: chown worked")
+            PY

@@ -72,11 +72,12 @@ class AsyncSandbox(_Wrapper):
 
     start = _call(Sandbox, "start", lambda self, _: self)
     restore = _call(Sandbox, "restore", lambda self, _: self)
+    fork = _call(Sandbox, "fork", lambda self, sb: AsyncSandbox.of(sb))
     spawn = _call(Sandbox, "spawn", lambda self, job: AsyncJob(job))
-    exec, python, put, put_dir, get, get_dir, port, stats, stop, delete, snapshot, list_snapshots, delete_snapshot, pause, resume, renew, allow, deny, egress_rules, egress_denied = (
+    exec, python, put, put_dir, get, get_dir, port, stats, stop, delete, snapshot, list_snapshots, delete_snapshot, pause, resume, renew, allow, deny, egress_rules, egress_denied, egress_seen = (
         _call(Sandbox, n) for n in ("exec", "python", "put", "put_dir", "get", "get_dir", "port", "stats", "stop", "delete",
                                     "snapshot", "list_snapshots", "delete_snapshot", "pause", "resume", "renew",
-                                    "allow", "deny", "egress_rules", "egress_denied"))
+                                    "allow", "deny", "egress_rules", "egress_denied", "egress_seen"))
 
 
 async def create_sandbox(image=None, **kw) -> AsyncSandbox:
