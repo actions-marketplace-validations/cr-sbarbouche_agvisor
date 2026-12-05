@@ -19,8 +19,9 @@ host, image = os.environ.get("AGVISOR_HOST"), os.environ.get("AGVISOR_IMAGE", "p
 
 
 class Run:
-    def __init__(self, id, scenario, **params):
-        self.id, self.scenario, self.params, self.events, self.t0, self.buf = id, scenario, params, [], time.monotonic(), ""
+    def __init__(self, id, scenario, script=None, **params):
+        self.id, self.scenario, self.script, self.params = id, scenario, script, params
+        self.events, self.t0, self.buf, self.detail = [], time.monotonic(), "", None
 
     def say(self, text):
         self.events.append([round(time.monotonic() - self.t0, 2), text])
@@ -34,12 +35,12 @@ class Run:
     def done(self, outcome):
         if self.buf:
             self.say(self.buf)
-        print("RESULT " + json.dumps({"id": self.id, "scenario": self.scenario, "params": self.params, "events": self.events,
-                                      "outcome": outcome, "seconds": round(time.monotonic() - self.t0, 2)}), flush=True)
+        print("RESULT " + json.dumps({"id": self.id, "scenario": self.scenario, "params": self.params, "script": self.script, "events": self.events,
+                                      "outcome": outcome, "detail": self.detail, "seconds": round(time.monotonic() - self.t0, 2)}), flush=True)
 
 
 def sandbox(**kw):
-    return create_sandbox(image, host=host, lifetime=600, **{"network": "none", **kw})
+    return create_sandbox(image, host=host, lifetime=600, **({} if "egress" in kw else {"network": "none"}), **kw)
 
 
 def exec_run(run, sb, cmd, timeout=90):
@@ -48,8 +49,8 @@ def exec_run(run, sb, cmd, timeout=90):
         r = sb.exec(cmd, timeout=timeout, on_output=run.feed)
         return f"exit {r.returncode}"
     except SandboxGone as e:
-        text = str(e).strip().replace("\n", " ")
-        run.say(f"SandboxGone: {text[:200]}")
+        run.detail = str(e).strip()  # docker's and runsc's own words: long, so the page keeps them behind a click
+        run.say("exec() raised SandboxGone: the sandbox was ended")
         return "SandboxGone"
 
 
@@ -57,24 +58,25 @@ def exec_run(run, sb, cmd, timeout=90):
 MEMORY = ("import sys\nheld = []\nfor i in range(1, 13):\n    held.append(bytearray(b'\\x01') * (128 * 2**20))\n"
           "    print(f'holding {i * 128} MiB', flush=True)\nprint('done: 1536 MiB held')")
 for mem in ("256m", "512m", "1g", "2g"):
-    run = Run(f"memory-{mem}", "memory", memory=mem)
+    run = Run(f"memory-{mem}", "memory", MEMORY, memory=mem)
     with sandbox(limits=Limits(memory=mem)) as sb:
         run.done(exec_run(run, sb, f"python3 -c {shlex.quote(MEMORY)}"))
 
 # 2. processes: start `sleep`s until something gives
 PIDS = ("import subprocess\nprocs = []\ntry:\n    while True:\n        procs.append(subprocess.Popen(['sleep', '300']))\n"
-        "        if len(procs) % 32 == 0:\n            print(f'{len(procs)} processes running', flush=True)\n"
+        "        if len(procs) % 8 == 0:\n            print(f'{len(procs)} processes running', flush=True)\n"
         "except OSError as e:\n    print(f'could not start process {len(procs) + 1}: {e}', flush=True)")
 for pids in (64, 256, 512):
-    run = Run(f"pids-{pids}", "pids", pids=pids)
+    run = Run(f"pids-{pids}", "pids", PIDS, pids=pids)
     with sandbox(limits=Limits(pids=pids)) as sb:
         run.done(exec_run(run, sb, f"python3 -c {shlex.quote(PIDS)}"))
 
 # 3. cpu: four busy loops, and what the sandbox's own meter says
+CPU = "for i in 1 2 3 4; do (while :; do :; done) & done; wait"
 for cpus in (1, 2, 4):
-    run = Run(f"cpu-{cpus}", "cpu", cpus=cpus)
+    run = Run(f"cpu-{cpus}", "cpu", CPU, cpus=cpus)
     with sandbox(limits=Limits(cpus=cpus)) as sb:
-        job = sb.spawn("for i in 1 2 3 4; do (while :; do :; done) & done; wait", timeout=60)
+        job = sb.spawn(CPU, timeout=60)
         run.say("started 4 busy loops")
         time.sleep(6)
         for _ in range(3):
@@ -97,7 +99,7 @@ r = subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", "--no-cac
 print(f"{'pip install six':<34} {'ok' if r.returncode == 0 else 'failed'}", flush=True)
 '''
 for mode, kw in (("none", {"network": "none"}), ("allowlist", {"egress": ["pypi.org", "files.pythonhosted.org"]}), ("learn", {"egress": ["*"]})):
-    run = Run(f"network-{mode}", "network", network=mode)
+    run = Run(f"network-{mode}", "network", NET, network=mode)
     with sandbox(**kw) as sb:
         sb.put("/tmp/net.py", NET.encode())
         outcome = exec_run(run, sb, "python3 /tmp/net.py", timeout=120)
@@ -123,14 +125,14 @@ for name, call in (("chown to uid 1000 ", lambda: os.chown("/tmp", 1000, 1000)),
         print(name, "denied:", e.strerror, flush=True)
 '''
 for hardened in (False, True):
-    run = Run(f"privileges-{'hardened' if hardened else 'default'}", "privileges", hardened=hardened)
+    run = Run(f"privileges-{'hardened' if hardened else 'default'}", "privileges", PROBE, hardened=hardened)
     with sandbox(hardened=hardened) as sb:
         sb.put("/tmp/probe.py", PROBE.encode())
         run.done(exec_run(run, sb, "python3 /tmp/probe.py"))
 
 # 6. fork: one snapshot, three tries
 TRAIN = "import sys\nlr = float(sys.argv[1])\nx = 0.0\nfor _ in range(20):\n    x -= lr * 2 * (x - 3)\nprint(f'lr={lr}: x={x:.4f} loss={(x - 3) ** 2:.2e}')\n"
-run = Run("fork", "fork")
+run = Run("fork", "fork", TRAIN)
 name = f"demo-{uuid.uuid4().hex[:6]}"
 base = create_sandbox(image, host=host, name=name, network="none", lifetime=600)
 kids = []
