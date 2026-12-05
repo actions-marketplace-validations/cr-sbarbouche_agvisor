@@ -40,7 +40,27 @@ class Run:
 
 
 def sandbox(**kw):
-    return create_sandbox(image, host=host, lifetime=600, **({} if "egress" in kw else {"network": "none"}), **kw)
+    opts = {} if "egress" in kw else {"network": "none"}  # egress= makes a network of its own
+    return create_sandbox(image, host=host, lifetime=600, **{**opts, **kw})
+
+
+FAILED = []
+
+
+class attempt:
+    """One scenario: if it breaks, say so and go on, so a single bug doesn't cost the rest of the recording."""
+
+    def __init__(self, run):
+        self.run = run
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, kind, err, _):
+        if err:
+            print(f"FAILED {self.run.id}: {err!r}", flush=True)
+            FAILED.append(self.run.id)
+        return bool(err)
 
 
 def exec_run(run, sb, cmd, timeout=90):
@@ -59,7 +79,7 @@ MEMORY = ("import sys\nheld = []\nfor i in range(1, 13):\n    held.append(bytear
           "    print(f'holding {i * 128} MiB', flush=True)\nprint('done: 1536 MiB held')")
 for mem in ("256m", "512m", "1g", "2g"):
     run = Run(f"memory-{mem}", "memory", MEMORY, memory=mem)
-    with sandbox(limits=Limits(memory=mem)) as sb:
+    with attempt(run), sandbox(limits=Limits(memory=mem)) as sb:
         run.done(exec_run(run, sb, f"python3 -c {shlex.quote(MEMORY)}"))
 
 # 2. processes: start `sleep`s until something gives
@@ -68,14 +88,14 @@ PIDS = ("import subprocess\nprocs = []\ntry:\n    while True:\n        procs.app
         "except OSError as e:\n    print(f'could not start process {len(procs) + 1}: {e}', flush=True)")
 for pids in (64, 256, 512):
     run = Run(f"pids-{pids}", "pids", PIDS, pids=pids)
-    with sandbox(limits=Limits(pids=pids)) as sb:
+    with attempt(run), sandbox(limits=Limits(pids=pids)) as sb:
         run.done(exec_run(run, sb, f"python3 -c {shlex.quote(PIDS)}"))
 
 # 3. cpu: four busy loops, and what the sandbox's own meter says
 CPU = "for i in 1 2 3 4; do (while :; do :; done) & done; wait"
 for cpus in (1, 2, 4):
     run = Run(f"cpu-{cpus}", "cpu", CPU, cpus=cpus)
-    with sandbox(limits=Limits(cpus=cpus)) as sb:
+    with attempt(run), sandbox(limits=Limits(cpus=cpus)) as sb:
         job = sb.spawn(CPU, timeout=60)
         run.say("started 4 busy loops")
         time.sleep(6)
@@ -100,7 +120,7 @@ print(f"{'pip install six':<34} {'ok' if r.returncode == 0 else 'failed'}", flus
 '''
 for mode, kw in (("none", {"network": "none"}), ("allowlist", {"egress": ["pypi.org", "files.pythonhosted.org"]}), ("learn", {"egress": ["*"]})):
     run = Run(f"network-{mode}", "network", NET, network=mode)
-    with sandbox(**kw) as sb:
+    with attempt(run), sandbox(**kw) as sb:
         sb.put("/tmp/net.py", NET.encode())
         outcome = exec_run(run, sb, "python3 /tmp/net.py", timeout=120)
         if mode == "allowlist":
@@ -126,38 +146,49 @@ for name, call in (("chown to uid 1000 ", lambda: os.chown("/tmp", 1000, 1000)),
 '''
 for hardened in (False, True):
     run = Run(f"privileges-{'hardened' if hardened else 'default'}", "privileges", PROBE, hardened=hardened)
-    with sandbox(hardened=hardened) as sb:
+    with attempt(run), sandbox(hardened=hardened) as sb:
         sb.put("/tmp/probe.py", PROBE.encode())
         run.done(exec_run(run, sb, "python3 /tmp/probe.py"))
 
 # 6. fork: one snapshot, three tries
 TRAIN = "import sys\nlr = float(sys.argv[1])\nx = 0.0\nfor _ in range(20):\n    x -= lr * 2 * (x - 3)\nprint(f'lr={lr}: x={x:.4f} loss={(x - 3) ** 2:.2e}')\n"
 run = Run("fork", "fork", TRAIN)
-name = f"demo-{uuid.uuid4().hex[:6]}"
-base = create_sandbox(image, host=host, name=name, network="none", lifetime=600)
-kids = []
-try:
-    base.put("/workspace/train.py", TRAIN.encode())
-    run.say("base: train.py written to /workspace")
-    base.snapshot("ready")
-    run.say("base: snapshot 'ready'")
-    results = []
-    for lr in (0.01, 0.1, 0.5):
-        t = time.monotonic()
-        kid = base.fork("ready")
-        kids.append(kid)
-        run.say(f"fork {len(kids)}: started in {time.monotonic() - t:.1f} s ({kid.name.removeprefix('agvisor-')})")
-        out = kid.exec(f"python3 train.py {lr}").stdout.strip()
-        run.say(f"fork {len(kids)}: {out}")
-        results.append((float(out.split("loss=")[1]), lr))
-    run.say(f"best: lr={min(results)[1]}")
-    run.say("base is unchanged: " + base.exec("ls /workspace").stdout.split()[0] + " only")
-    run.done("done")
-finally:
-    for k in kids:
-        k.delete()
-    base.delete()
 
-print("META " + json.dumps({"runsc": subprocess.run(["runsc", "--version"], capture_output=True, text=True).stdout.split("\n")[0],
+
+def fork_demo():
+    base = create_sandbox(image, host=host, name=f"demo-{uuid.uuid4().hex[:6]}", network="none", lifetime=600)
+    kids = []
+    try:
+        base.put("/workspace/train.py", TRAIN.encode())
+        run.say("base: train.py written to /workspace")
+        base.snapshot("ready")
+        run.say("base: snapshot 'ready'")
+        results = []
+        for lr in (0.01, 0.1, 0.5):
+            t = time.monotonic()
+            kid = base.fork("ready")
+            kids.append(kid)
+            run.say(f"fork {len(kids)}: started in {time.monotonic() - t:.1f} s ({kid.name.removeprefix('agvisor-')})")
+            out = kid.exec(f"python3 train.py {lr}").stdout.strip()
+            run.say(f"fork {len(kids)}: {out}")
+            results.append((float(out.split("loss=")[1]), lr))
+        run.say(f"best: lr={min(results)[1]}")
+        run.say("base is unchanged: " + base.exec("ls /workspace").stdout.split()[0] + " only")
+        run.done("done")
+    finally:
+        for k in kids:
+            k.delete()
+        base.delete()
+
+
+with attempt(run):
+    fork_demo()
+
+try:
+    runsc = subprocess.run(["runsc", "--version"], capture_output=True, text=True).stdout.split("\n")[0]
+except OSError:  # not on this machine's PATH: the docker host has it
+    runsc = None
+print("META " + json.dumps({"runsc": runsc,
                             "image": image, "run": os.environ.get("GITHUB_RUN_ID"), "repository": os.environ.get("GITHUB_REPOSITORY"),
                             "sha": os.environ.get("GITHUB_SHA"), "date": time.strftime("%Y-%m-%d", time.gmtime())}), flush=True)
+sys.exit(1 if FAILED else 0)
