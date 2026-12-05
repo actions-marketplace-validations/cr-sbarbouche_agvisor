@@ -360,7 +360,7 @@ with create_sandbox("mcr.microsoft.com/playwright/python:v1.65.2-noble", network
 sb = create_sandbox("python:3.12-slim", hardened=True)
 ```
 
-`hardened=True` starts the sandbox with `--cap-drop=ALL` and `--security-opt=no-new-privileges`, on top of gVisor: root inside has no capability at all, and nothing, a setuid binary included, can gain one. It can't `chown` to another user, switch user (`setuid`, `su`, `sudo`, so no `apt-get`), or bind a port below 1024. Python, pip, node, git, venvs, files, jobs and `put`/`get` work as before. Headless only; fixed at creation; a `fork()` of a hardened sandbox is hardened. `agvisor run --hardened`, `hardened: true` in the Action and `AGVISOR_HARDENED=1` for the MCP server.
+`hardened=True` starts the sandbox with `--cap-drop=ALL` and `--security-opt=no-new-privileges`, on top of gVisor: root inside has no capability at all, and nothing, a setuid binary included, can gain one. It can't `chown` to another user, switch user (`setuid`, `su`, `sudo`, so no `apt-get`), or gain a capability back. Python, pip, node, git, venvs, files, jobs and `put`/`get` work as before. Headless only; fixed at creation; a `fork()` of a hardened sandbox is hardened. `agvisor run --hardened`, `hardened: true` in the Action and `AGVISOR_HARDENED=1` for the MCP server.
 
 - It is a second layer, not the first: gVisor already keeps a sandbox's capabilities to itself, and agvisor's own egress proxy has always run this way. Use it for code you don't trust, and leave it off for a sandbox that has to `apt-get install`.
 - There is no non-root or read-only-root option: `/workspace` is created owned by root, and agvisor keeps a few files of its own in the sandbox. `tests/test_gvisor_hardened.py` runs it against real gVisor.

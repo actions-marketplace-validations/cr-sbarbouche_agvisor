@@ -18,16 +18,9 @@ from agvisor import cli, create_sandbox
 
 host, image = os.environ.get("AGVISOR_HOST"), os.environ.get("AGVISOR_IMAGE")
 PROBE = r'''
-import ctypes, json, os, socket
+import ctypes, json, os
 out = {"no_new_privs": ctypes.CDLL(None).prctl(39, 0, 0, 0, 0)}  # PR_GET_NO_NEW_PRIVS
-
-
-def bind80():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 80))
-
-
-for name, call in (("chown", lambda: os.chown("/tmp", 1000, 1000)), ("setuid", lambda: os.setuid(1000)), ("bind80", bind80)):
+for name, call in (("chown", lambda: os.chown("/tmp", 1000, 1000)), ("setuid", lambda: os.setuid(1000))):
     try:
         call()
         out[name] = "ok"
@@ -48,13 +41,14 @@ def probe(sb):
 # 1. the difference: a plain sandbox can chown and switch user, a hardened one can do neither
 with create_sandbox(image, host=host, network="none") as sb:
     plain = probe(sb)
-assert plain["no_new_privs"] == 0 and (plain["chown"], plain["setuid"], plain["bind80"]) == ("ok", "ok", "ok"), plain
+assert plain["no_new_privs"] == 0 and (plain["chown"], plain["setuid"]) == ("ok", "ok"), plain
+assert int(plain["cap"]["CapBnd"], 16) != 0, plain  # docker's default set of capabilities
 print("default:  ", plain)
 
 with create_sandbox(image, host=host, network="none", hardened=True) as sb:
     hard = probe(sb)
-    assert hard["no_new_privs"] == 1 and (hard["chown"], hard["setuid"], hard["bind80"]) == ("denied", "denied", "denied"), hard
-    assert set(hard["cap"].values()) <= {"0000000000000000"} or not hard["cap"], hard  # no capability left, if gVisor says
+    assert hard["no_new_privs"] == 1 and (hard["chown"], hard["setuid"]) == ("denied", "denied"), hard
+    assert int(hard["cap"]["CapBnd"], 16) == 0 and int(hard["cap"]["CapEff"], 16) == 0, hard  # no capability left
     print("hardened: ", hard)
 
     # 2. and it still works: shell, files, python, jobs, stats

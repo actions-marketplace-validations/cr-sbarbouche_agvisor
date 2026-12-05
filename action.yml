@@ -29,7 +29,7 @@ inputs:
     description: "true = open network (public hosts only, logged); when the script ends the log prints the hosts it reached, as an `egress` list to paste in. Not with `egress`"
     default: "false"
   hardened:
-    description: "true = drop every Linux capability and forbid gaining one: root inside can't chown to another user, switch user (no apt-get) or bind below 1024"
+    description: "true = drop every Linux capability and forbid gaining one: root inside can't chown to another user or switch user (no apt-get)"
     default: "false"
   host:
     description: "Docker host to run the sandbox on instead of this machine, e.g. ssh://ci@vm (the ssh key is set up by an earlier step)"

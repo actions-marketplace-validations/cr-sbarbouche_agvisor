@@ -320,7 +320,7 @@ class Sandbox:
         if self.lifetime or self.idle_ttl:  # PID 1 ends on its own: the container exits, then --rm deletes it, even if we crash
             a.append("--rm")
         a.append("--label=agvisor=1")  # what list_sandboxes() finds
-        if self.hardened:  # no capability at all (root can't chown, setuid or bind below 1024), and no way to gain one
+        if self.hardened:  # no capability at all (root can't chown or setuid), and no way to gain one
             a += ["--cap-drop=ALL", "--security-opt=no-new-privileges"]
         if self.owner:
             a.append(f"--label=agvisor.owner={self.owner}")
@@ -1055,7 +1055,7 @@ def create_sandbox(
               /dev, /run or a socket. Links inside the directory resolve in the sandbox's own filesystem, so one that points
               at /etc/passwd shows the sandbox's file, not the host's. Fixed at creation. Use put_dir() for a copy it may edit.
     hardened  True -> every Linux capability is dropped and none can be gained (--cap-drop=ALL, no-new-privileges), on top of
-              gVisor: root inside can't chown, switch user (so no apt-get), or bind a port below 1024; python, pip, node, git
+              gVisor: root inside can't chown, or switch user (so no apt-get); python, pip, node, git
               and files work as before. Headless only. Fixed at creation.
     runtime  The docker runtime, default "runsc". Name a second one (e.g. "runsc-gui", same runsc plus the GUI
               flags) to keep the strict one for headless sandboxes. Must be a gVisor runtime: plain runc is
