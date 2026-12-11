@@ -6,8 +6,10 @@ over stdio by the real mcp client, the way an agent reaches it. test_gvisor_mcp.
 AGVISOR_HOST unset -> docker on this machine. AGVISOR_IMAGE: Debian/Ubuntu-based, with python3.
 """
 import asyncio
+import json
 import os
 import subprocess
+import tempfile
 import uuid
 
 from mcp import Client, StdioServerParameters
@@ -19,6 +21,8 @@ host = os.environ.get("AGVISOR_HOST")
 # the stdio client hands the server only a few variables by default: pass everything, plus a throwaway-friendly config
 env = {**os.environ, "AGVISOR_NETWORK": "none", "AGVISOR_IDLE_TTL": "120", "AGVISOR_LIFETIME": "600"}
 env.pop("AGVISOR_NAME", None)  # anonymous sandbox: the snapshot tools only exist for named ones
+LOG = os.path.join(tempfile.mkdtemp(), "audit.jsonl")
+env["AGVISOR_LOG"] = LOG  # every tool call below is recorded; checked at the end
 
 
 def leftovers():  # sandboxes agvisor made and nobody deleted
@@ -84,6 +88,17 @@ async def main():
 
         assert "cannot" in await text(c, "read_file", path="/tmp/missing")  # a failure comes back as text, the server lives
         assert "[exit 0]" in await text(c, "run", command="true")
+    rows = [json.loads(line) for line in open(LOG)]  # AGVISOR_LOG: the calls above, as the real server wrote them
+    starts = [r for r in rows if r.get("event") == "server_start"]
+    assert len(starts) == 2 and starts[1]["config"]["network"] == "none" and starts[1]["config"]["name"] is None, starts  # the named one, then this
+    assert starts[0]["config"]["name"] == name and "snapshot" in starts[0]["tools"] and "snapshot" not in starts[1]["tools"]
+    calls = [r for r in rows if "tool" in r]
+    uname = next(r for r in calls if r["tool"] == "run" and r["args"]["command"] == "uname -r")
+    assert "gvisor" in uname["result"] and uname["exit"] == 0 and uname["sandbox"].startswith("agvisor-") and uname["seconds"] > 0, uname
+    assert {"write_file", "read_file", "python", "start_job", "job_output", "stats"} <= {r["tool"] for r in calls}
+    assert any(r["tool"] == "read_file" and "cannot" in r["result"] for r in calls)  # a failure the agent saw is in the log too
+    assert [r for r in rows if r.get("event") == "sandbox_created"]
+    assert oct(os.stat(LOG).st_mode & 0o777) == "0o600"
     for _ in range(30):  # the server's atexit reset() runs once stdin closes
         if set(leftovers()) <= set(before):
             break

@@ -135,6 +135,29 @@ For a remote host the RDP port is on that host's `127.0.0.1`: tunnel it with `ss
 
 `network="isolated"` keeps the internet but stops sandboxes from connecting to each other: they share one docker bridge, `agvisor-isolated`, created with inter-container traffic off. It does not touch `docker0`, so a host firewall written for `docker0` doesn't see these sandboxes: add rules for the new bridge (`br-…`, see `docker network inspect agvisor-isolated`). Docker's embedded DNS doesn't work under gVisor, so agvisor gives each isolated sandbox the same resolver servers a sandbox on `"bridge"` gets. Files were never shared between sandboxes; this is only about the network.
 
+### Several tries from one starting point
+
+```python
+with create_sandbox("python:3.12", name="repo") as sb:
+    sb.exec("git clone https://github.com/me/repo && cd repo && pip install -e .")
+    sb.snapshot("ready")
+    tries = [sb.fork("ready") for _ in range(3)]    # three new sandboxes, each with /workspace as it was at "ready"
+    try:
+        for i, t in enumerate(tries):
+            t.exec(f"cd repo && ./attempt.sh {i} && pytest -q")   # in parallel with threads or aio if you like
+        best = max(tries, key=lambda t: score(t))
+        best.get_dir("/workspace/repo", "out")
+    finally:
+        for t in tries:
+            t.delete()
+```
+
+`fork(tag, name=None)` makes a new, started, named sandbox whose `/workspace` is a copy of snapshot `tag`, with the parent's image, limits, network, egress, env, mounts, `hardened` and owner. The parent isn't touched: it need not be running, isn't paused, and keeps its snapshot. Each fork is a sandbox of its own: `stop()` keeps its files, `delete()` erases them, it can take snapshots, and `list_sandboxes()` shows it. Deleting the parent does not delete its forks.
+
+- `name` defaults to the parent's name plus `-f` and six hex digits; `ValueError` for a name that is taken (it never overwrites a sandbox), a bad name or a snapshot that doesn't exist.
+- Each fork costs a copy of the snapshot's disk, made in a throwaway gVisor container like `restore()`'s (it needs `sh`, `rm`, `cp` in the image). Only `/workspace` is forked: not processes, memory, or what lives outside it (see *Not kept* above).
+- A fork has the parent's creation-time settings: `egress` is the list the parent was made with, not the rules after an `allow()`. `tests/test_gvisor_fork.py` runs it against real gVisor.
+
 ### Limiting outbound traffic
 
 ```python
@@ -145,7 +168,7 @@ sb.exec("curl https://example.com")  # 403 from the proxy: "example.com:443 is n
 
 The sandbox gets a private docker network (`--internal`: no route out) and the only thing on it besides the sandbox is a small allowlist proxy, which also sits on the default bridge. `HTTP_PROXY`/`HTTPS_PROXY` point at it, so `pip`, `apt`, `curl` and Python's `urllib` just work; code that ignores the variables has no route anywhere. Sandboxes with `egress=` can't reach each other either: each has its own network.
 
-- Entries are `host` (exact), `*.host` (subdomains, not `host` itself), an IPv4 address or an IPv4 network, with an optional `:port`. Ports default to 80 and 443; `host:*` is any port. There is no allow-everything entry: that is `network="bridge"`.
+- Entries are `host` (exact), `*.host` (subdomains, not `host` itself), an IPv4 address or an IPv4 network, with an optional `:port`. Ports default to 80 and 443; `host:*` is any port. `*` alone is every name and every public address, which is [an open network that is logged](#learning-the-allowlist), not `network="bridge"`: private addresses stay shut.
 - `!entry` shuts a host out and wins over every allow: `egress=["*.example.com", "!admin.example.com"]`. Its port defaults to *every* port (an allow's is 80 and 443), so `!example.com` is all of it. At least one entry must be an allow.
 - **A name only gets through if it resolves to public addresses**, so a name can't be used to reach `10.x`, the docker host or the cloud metadata endpoint (`169.254.169.254`). Reaching a private address takes an entry that says so (`10.0.0.5`, `10.0.0.0/24`). The proxy connects to the address it checked, so a second lookup can't swap it.
 - It is an HTTP(S) proxy: raw sockets (SYN scans, ICMP, UDP) don't pass.
@@ -169,11 +192,30 @@ sb.deny("pypi.org")                  # and back; tunnels that are open to it are
 sb.egress_rules()                    # ["!pypi.org", "*.pythonhosted.org"]
 ```
 
-The decision is yours, not the code's in the sandbox: it has no API to the rules (they are a file in the proxy's container, and the sandbox can only reach the proxy's port). `allow(*entries)` takes the same entries as `egress=` and un-denies one that was denied; `deny(*entries)` removes the entry and puts a `!entry` in its place, so it also carves a name out of a wildcard. `egress_denied()` leaves out what is allowed by now, so it is the list to show whoever approves. From a shell: `agvisor allow NAME host...`, `agvisor deny NAME host...`, `agvisor egress NAME [--denied]`. The MCP server's agent gets a read-only `egress_blocked()` tool (with `AGVISOR_EGRESS` or `AGVISOR_INJECT`), so it can tell you which host it needs; only you can allow it.
+The decision is yours, not the code's in the sandbox: it has no API to the rules (they are a file in the proxy's container, and the sandbox can only reach the proxy's port). `allow(*entries)` takes the same entries as `egress=` and un-denies one that was denied; `deny(*entries)` removes the entry and puts a `!entry` in its place, so it also carves a name out of a wildcard. `egress_denied()` leaves out what is allowed by now, so it is the list to show whoever approves. From a shell: `agvisor allow NAME host...`, `agvisor deny NAME host...`, `agvisor egress NAME [--denied | --seen]`. The MCP server's agent gets a read-only `egress_blocked()` tool (with `AGVISOR_EGRESS` or `AGVISOR_INJECT`), so it can tell you which host it needs; only you can allow it.
 
 - Changes apply to new connections at once (the proxy reloads on a signal), and close the open tunnels that the new rules no longer let through, so a `deny()` also stops a download in progress. A bad rules file is ignored: the old rules stay.
 - `egress_denied()` reads the proxy's log (one line per connection): fine for a long session, a few MB per million connections. Two callers changing rules at the same moment can lose one update: one controller per sandbox.
 - Needs `egress=` or `inject=` at creation (`ValueError` otherwise), and `SandboxGone` once the sandbox has expired and its proxy is gone. `tests/test_gvisor_egress_live.py` runs all of this against real gVisor.
+
+#### Learning the allowlist
+
+You rarely know up front which hosts a job needs. Run it once with `egress=["*"]`, read what it reached, and use that as the allowlist:
+
+```python
+with create_sandbox("python:3.12-slim", egress=["*"]) as sb:       # open, but logged, and shut to private addresses
+    sb.exec("pip install requests && python fetch.py")
+    seen = sb.egress_seen()   # ["pypi.org:443", "files.pythonhosted.org:443", "api.example.com:443"]
+
+with create_sandbox("python:3.12-slim", egress=seen) as sb:        # the same code, under exactly that list
+    sb.exec("pip install requests && python fetch.py")
+```
+
+From a shell, `agvisor run IMAGE --learn -- COMMAND` does the first half and prints the list on stderr (one `host:port` per line, ready for `--egress`); for the GitHub Action it is `learn: true`; for the MCP server `AGVISOR_EGRESS=*`, then `agvisor egress NAME --seen`.
+
+- `egress_seen()` is where the sandbox connected to, or tried to and could not reach, as `host:port`, in the order it first did, whatever the rules say now. A refusal is not in it (`egress_denied()` has those). The names are exactly the ones it used: no wildcards, one entry per port, so review the list before you trust it.
+- `*` still goes through the proxy's checks: a name must resolve to public addresses and a literal address must be public, so the metadata endpoint, `10.x`, `192.168.x` and the docker host are refused. `deny("host")` carves a name out of it; `!*` is not an entry.
+- A learning run is not a protection: the code can send anything to anywhere on the internet, and what it does only on some inputs isn't in the list. It reads the proxy's log, like `egress_denied()`. `tests/test_gvisor_egress_learn.py` runs it against real gVisor.
 
 #### Credentials the sandbox can use but not read
 
@@ -312,6 +354,17 @@ with create_sandbox("mcr.microsoft.com/playwright/python:v1.65.2-noble", network
 - Playwright's version must match the browsers in the image (the tag, `v1.65.2` above). The image is ~2 GB.
 - CI runs both examples against real gVisor.
 
+### Dropping every capability
+
+```python
+sb = create_sandbox("python:3.12-slim", hardened=True)
+```
+
+`hardened=True` starts the sandbox with `--cap-drop=ALL` and `--security-opt=no-new-privileges`, on top of gVisor: root inside has no capability at all, and nothing, a setuid binary included, can gain one. It can't `chown` to another user, switch user (`setuid`, `su`, `sudo`, so no `apt-get`), or gain a capability back. Python, pip, node, git, venvs, files, jobs and `put`/`get` work as before. Headless only; fixed at creation; a `fork()` of a hardened sandbox is hardened. `agvisor run --hardened`, `hardened: true` in the Action and `AGVISOR_HARDENED=1` for the MCP server.
+
+- It is a second layer, not the first: gVisor already keeps a sandbox's capabilities to itself, and agvisor's own egress proxy has always run this way. Use it for code you don't trust, and leave it off for a sandbox that has to `apt-get install`.
+- There is no non-root or read-only-root option: `/workspace` is created owned by root, and agvisor keeps a few files of its own in the sandbox. `tests/test_gvisor_hardened.py` runs it against real gVisor.
+
 ### Expiry and cleanup
 
 ```python
@@ -333,7 +386,7 @@ for sb in list_sandboxes(host="ssh://user@my-vm"):                 # every agvis
 
 ## Examples
 
-[`examples/`](https://github.com/cr-sbarbouche/agvisor/tree/main/examples) has eleven small, runnable scripts (quickstart, resuming and snapshots, limits, files and jobs, the egress allowlist, `network="isolated"`, the `/workspace` cap, a headless browser with and without `egress=`, Claude Code's CLI with its API key out of reach, and a one-sandbox-per-trial evaluation harness). CI runs all of them against real gVisor.
+[`examples/`](https://github.com/cr-sbarbouche/agvisor/tree/main/examples) has twelve small, runnable scripts (quickstart, resuming and snapshots, limits, files and jobs, the egress allowlist, `network="isolated"`, the `/workspace` cap, a headless browser with and without `egress=`, Claude Code's CLI with its API key out of reach, a one-sandbox-per-trial evaluation harness, and learning an allowlist then forking a snapshot). CI runs all of them against real gVisor.
 
 ## Coding agents (skill + MCP server)
 
@@ -349,10 +402,12 @@ Settings are environment variables, so the agent can't pick its own image, netwo
 | `AGVISOR_HOST` | local docker / `$DOCKER_HOST`; `ssh://user@vm` for a remote Linux host |
 | `AGVISOR_NETWORK` | `none` (no internet: `pip install` fails). `bridge` for internet |
 | `AGVISOR_EGRESS` | unset. Comma-separated hosts the sandbox may reach, e.g. `pypi.org,files.pythonhosted.org`: [`egress=`](#limiting-outbound-traffic), instead of `AGVISOR_NETWORK` |
+| `AGVISOR_HARDENED` | unset. `1` drops every Linux capability and forbids gaining one ([`hardened=`](#dropping-every-capability)): no `apt-get`, no `chown` to another user |
 | `AGVISOR_INJECT` | unset. Credentials the sandbox can use but not read, as JSON: `{"api.example.com": {"Authorization": "Bearer sk-..."}}` ([`inject=`](#credentials-the-sandbox-can-use-but-not-read), needs `agvisor[inject]`). Those hosts are reachable; it replaces `AGVISOR_NETWORK` like `AGVISOR_EGRESS`, and can be combined with it |
 | `AGVISOR_PORTS` | unset. Comma-separated container ports to reach from your machine, e.g. `8000,3000` ([`ports=`](#reaching-a-server-inside)); adds a `port(container_port)` tool that returns the address. Needs `AGVISOR_NETWORK=bridge` or `isolated`, without `AGVISOR_EGRESS` / `AGVISOR_INJECT` |
 | `AGVISOR_ENV` | unset. Environment variables for the sandbox as JSON: `{"MODE": "ci"}` ([`env=`](#use)). The sandbox holds them: for a credential it should only use, `AGVISOR_INJECT` |
 | `AGVISOR_MOUNTS` | unset. `HOST_DIR:/DEST[,HOST_DIR:/DEST...]`: directories of the docker host shown to the sandbox read-only, e.g. `/data/models:/models` ([`mounts=`](#showing-a-host-directory-read-only)). Nothing is copied, and the agent can't change them |
+| `AGVISOR_LOG` | unset. A file that gets one JSON line for every tool call the agent makes, see [Audit log](#audit-log) |
 | `AGVISOR_IMAGE` | `ubuntu:24.04` |
 | `AGVISOR_CPUS` / `AGVISOR_MEMORY` | `2` / `2g` |
 | `AGVISOR_IDLE_TTL` / `AGVISOR_LIFETIME` | `600` / `3600` seconds |
@@ -363,6 +418,20 @@ Settings are environment variables, so the agent can't pick its own image, netwo
 By default the sandbox is anonymous: no `/workspace` volume, so nothing is shared between projects, and the sandbox can't see your files (the agent writes code in with `write_file`).
 
 With `AGVISOR_NAME=my-project` the agent also gets `snapshot(tag)`, `restore(tag)`, `list_snapshots()` and `delete_snapshot(tag)`: copies of `/workspace` it can save and roll back to, e.g. before a risky `pip install` (no tag means `checkpoint`). `reset()` then keeps `/workspace` (use `restore()` to roll that back). Mind the cost: `/workspace` is a volume with no size cap, shared by every server process that uses that name, and each snapshot is a full copy of it, up to `AGVISOR_SNAPSHOTS` of them (a fourth is refused until the agent deletes one). Claude Code:
+
+### Audit log
+
+`AGVISOR_LOG=/path/audit.jsonl` appends one JSON line per tool call: what the agent asked, what came back, how long it took.
+
+```json
+{"time": "2026-11-29T10:12:03.482+00:00", "tool": "run", "args": {"command": "pip install requests", "timeout": 120}, "sandbox": "agvisor-3f9a1c2e", "seconds": 4.213, "exit": 1, "result": "ERROR: ... 403 Forbidden\n[exit 1]"}
+```
+
+- Also one `{"event": "server_start", ...}` when the server starts, with what it was configured with (image, network or egress hosts, mounts, limits, the tools it offers: **no secret values**, only the names of the `AGVISOR_ENV` variables and the hosts of `AGVISOR_INJECT`), and one `sandbox_created` each time it makes a sandbox.
+- Arguments are cut at 2000 characters and results at 300 (the agent still gets the whole answer); `exit` is the command's exit code when the output ends in one; a call that raised has `error` instead of `result`. Every argument is recorded, defaults included.
+- The file is created readable by you alone, appended to and never rotated (rotate it with `logrotate`: the server opens it for each line). Several servers can share one file: each line is a single write. A log that can't be written is reported once on stderr and never fails the agent's call; a path that can't be written at all stops the server at start.
+- It records the agent's *tool calls*, not what the code did inside: a script that makes a hundred requests is one `run`. For the network, see `egress_blocked` and the proxy's `docker logs`. It holds what the agent typed, secrets it wrote into a command included.
+- `tests/test_mcp_audit.py` runs this through the real mcp library with no docker; `tests/test_mcp_stdio.py` checks it from a real server on real gVisor.
 
 ```sh
 claude mcp add agvisor -e AGVISOR_HOST=ssh://user@my-vm -- uvx --from 'agvisor[mcp]' agvisor-mcp
@@ -428,7 +497,7 @@ Run an agent, a test suite or any untrusted step in a gVisor sandbox on a GitHub
 
 ```yaml
 - uses: actions/checkout@v7
-- uses: cr-sbarbouche/agvisor@v0.1.9
+- uses: cr-sbarbouche/agvisor@v0.2.0
   env:
     ANTHROPIC_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
   with:
@@ -446,7 +515,7 @@ Run an agent, a test suite or any untrusted step in a gVisor sandbox on a GitHub
   with: {name: agent-out, path: agvisor-out}
 ```
 
-Inputs: `image` and `run` (required), `workspace` (default `.`, `""` for none), `output`, `egress`, `inject`, `cpus` (2), `memory` (2g), `timeout` (600 s). With no `egress` the network is open, as with `create_sandbox()`. Under the hood it is `agvisor run IMAGE --egress ... --inject HOST:HEADER=ENVVAR --put ... --get ... -- COMMAND`, which also works on any machine with docker and `runsc`.
+Inputs: `image` and `run` (required), `workspace` (default `.`, `""` for none), `output`, `egress`, `inject`, `learn`, `hardened`, `cpus` (2), `memory` (2g), `timeout` (600 s). With no `egress` the network is open, as with `create_sandbox()`. `learn: true` is the way to find the list: the network is open to public hosts, and the log of the step ends with the hosts the script reached, one per line, to paste into `egress`. `hardened: true` drops every Linux capability ([Dropping every capability](#dropping-every-capability)). Under the hood it is `agvisor run IMAGE --egress ... --inject HOST:HEADER=ENVVAR --put ... --get ... -- COMMAND`, which also works on any machine with docker and `runsc`.
 
 - The secret goes in the calling step's `env:` and `inject:` names the variable, so it never appears on a command line and the sandbox never holds it (see [credentials the sandbox can use but not read](#credentials-the-sandbox-can-use-but-not-read)).
 - The `workspace` copy is a tar through `docker exec`: a repository with large binaries makes it slow. The image must be Debian/Ubuntu-based (GNU `timeout` and `tar`).
@@ -466,7 +535,7 @@ jobs:
     runs-on: [self-hosted, gvisor]
     steps:
       - uses: actions/checkout@v7
-      - uses: cr-sbarbouche/agvisor@v0.1.9
+      - uses: cr-sbarbouche/agvisor@v0.2.0
         with: {image: "python:3.12-slim", run: "python agent.py"}
 ```
 
@@ -482,7 +551,7 @@ The `runsc` install step is skipped when docker already has the runtime. The run
           echo "$SSH_KEY" > ~/.ssh/id_ed25519 && chmod 600 ~/.ssh/id_ed25519
           echo "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
         env: {SSH_KEY: "${{ secrets.VM_SSH_KEY }}", SSH_KNOWN_HOSTS: "${{ vars.VM_KNOWN_HOSTS }}"}
-      - uses: cr-sbarbouche/agvisor@v0.1.9
+      - uses: cr-sbarbouche/agvisor@v0.2.0
         with: {host: "ssh://ci@vm.example.com", image: "python:3.12-slim", run: "python agent.py"}
 ```
 
@@ -503,6 +572,8 @@ Either way: the sandbox removes itself `timeout` + 5 minutes after it started ev
 - **`inject=` puts a TLS-ending proxy in the path of the sandbox's requests.** The proxy parses TLS and HTTP bytes that the sandbox sends it, under docker's `runc` rather than gVisor (see `egress=`), and holds the private key of the certificate the sandbox is told to trust, for the injected hosts only: whoever takes over the proxy can impersonate those hosts to that one sandbox and read the credentials in its environment. The credentials are in the proxy container's environment, so whoever can run `docker inspect` on the host can read them. A sandbox can use a credential for anything its host accepts, and read it back if the service echoes request headers. Inject the narrowest credential the task needs.
 - **`mounts=` shows host files to code you don't trust.** It is read-only, but read-only is all it is: everything under the path can be read, including secrets in it, and a kernel or runsc bug that gives write access gives it to the host's files. Mount the narrowest directory that does the job. Source paths under `/run`, `/var/run`, `/proc`, `/sys`, `/dev` and `*.sock` are refused as a guard against mistakes, not as a boundary.
 - **`renewable=True` lets the sandbox extend its own `lifetime`** (the deadline is a file inside it). Leave it off when `lifetime` is the budget for hostile code. `env=` values are in the sandbox's environment: it holds them (unlike `inject=`).
+- **`egress=["*"]` is a record, not a restriction.** It lets the code reach any public host, so use it to find an allowlist, not to run what you don't trust (`egress_seen()` can't list what the code only does on other inputs). Private addresses, the host and the metadata endpoint stay refused.
+- **`hardened=True` is defence in depth.** It removes capabilities inside gVisor; it doesn't change what gVisor itself exposes, and a sandbox that needs `apt-get` can't use it.
 - **`sb.allow()` and the CLI's `agvisor allow` widen what a sandbox can reach.** There is no way to call them from inside the sandbox, and the MCP server doesn't expose them to the agent; whoever can run docker on the host can change any proxy's rules anyway.
 - **`gui=True` runs `--privileged`.** Under gVisor that only grants simulated capabilities; under plain `runc` it would be real, so agvisor refuses `runc` for GUI sandboxes. The RDP password is random per sandbox and the gateway token is encrypted and authenticated, but anyone holding a token can open a session until it expires.
 

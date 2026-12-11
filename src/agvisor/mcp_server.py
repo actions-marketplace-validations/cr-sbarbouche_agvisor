@@ -6,6 +6,8 @@ AGVISOR_CPUS (2), AGVISOR_MEMORY (2g), AGVISOR_IDLE_TTL (600 s), AGVISOR_LIFETIM
 AGVISOR_EGRESS (unset): comma-separated hosts the sandbox may reach (create_sandbox(egress=)), e.g.
 "pypi.org,files.pythonhosted.org"; it replaces AGVISOR_NETWORK. A `!host` entry shuts one out ("*.example.com,!admin.example.com").
 The agent can read what was refused (egress_blocked), and you can allow it while it runs: `agvisor allow NAME host`.
+"*" lets every public host through and logs it: a session in that mode ends with `agvisor egress NAME --seen`, the list for AGVISOR_EGRESS.
+AGVISOR_HARDENED (unset): 1 -> create_sandbox(hardened=True): no Linux capability, and none can be gained (no apt-get, no chown to another user).
 AGVISOR_INJECT (unset): credentials the sandbox can use but never sees, JSON like
 {"api.example.com": {"Authorization": "Bearer sk-..."}} (create_sandbox(inject=); needs agvisor[inject]); those hosts are
 reachable, and it replaces AGVISOR_NETWORK like AGVISOR_EGRESS does.
@@ -13,6 +15,8 @@ AGVISOR_ENV (unset): environment variables for the sandbox, JSON like {"MODE": "
 them: for a credential it should only use, AGVISOR_INJECT is the way.
 AGVISOR_MOUNTS (unset): HOST_DIR:/DEST[,HOST_DIR:/DEST...], directories of the docker host shown to the sandbox read-only
 (create_sandbox(mounts=)), e.g. "/data/models:/models". Nothing is copied, and the agent can't change them.
+AGVISOR_LOG (unset): a file that gets one JSON line for every tool call the agent makes (what it asked, what came back, how long it
+took) and one when the server starts (its configuration, without secret values). Append-only, created readable by you alone, never rotated.
 AGVISOR_PORTS (unset): comma-separated container ports to reach from your machine, e.g. "8000,3000" (create_sandbox(ports=));
 the agent learns the address from the port tool. Needs AGVISOR_NETWORK=bridge or isolated, and no AGVISOR_EGRESS/AGVISOR_INJECT.
 AGVISOR_NAME (unset) makes the sandbox a named one: /workspace is kept in a docker volume, and the snapshot tools
@@ -20,10 +24,16 @@ AGVISOR_NAME (unset) makes the sandbox a named one: /workspace is kept in a dock
 AGVISOR_PUT_DIR (unset): HOST_DIR:/DEST, a directory of yours copied into the sandbox when it is made (put_dir), e.g.
 "/home/me/proj:/workspace/proj". Skipped when /DEST already exists, so a resumed named sandbox keeps its edits."""
 import atexit
+import functools
+import inspect
 import json
 import os
+import re
 import shlex
+import sys
 import threading
+import time
+from datetime import datetime, timezone
 
 from . import egress_proxy
 from .limits import Limits
@@ -35,10 +45,93 @@ _EDIT = 1_000_000  # edit_file(): bytes of one file
 _CHECKPOINT = "checkpoint"  # the tag snapshot() and restore() use when the agent names none
 _sb = None  # One sandbox per server process. Anonymous unless AGVISOR_NAME is set: then /workspace is a volume with
 _lock = threading.Lock()  # no size cap, shared by every server process using that name.
+_LOG_STR = 2000  # AGVISOR_LOG: characters kept of one argument (a file's content, a command)
+_LOG_OUT = 300  # ... and of what came back
+_log_lock = threading.Lock()
+_log_failed = False  # say once that the log can't be written, not on every call
 
 
 def _env(key, default=None):
     return os.environ.get(f"AGVISOR_{key}") or default
+
+
+def _cut(text, n):
+    return text if len(text) <= n else f"{text[:n]}...[+{len(text) - n} chars]"
+
+
+def _log(record):
+    """AGVISOR_LOG: append `record` as one JSON line. One os.write on an O_APPEND file, so concurrent tool calls (and other
+    server processes using the same file) can't interleave lines. A disk that fails must not fail the agent's call."""
+    global _log_failed
+    path = _env("LOG")
+    if not path:
+        return
+    line = json.dumps({"time": datetime.now(timezone.utc).isoformat(timespec="milliseconds"), **record}, ensure_ascii=False) + "\n"
+    try:
+        with _log_lock:
+            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+            try:
+                os.write(fd, line.encode())
+            finally:
+                os.close(fd)
+    except OSError as e:
+        if not _log_failed:  # stderr: stdout is the MCP protocol
+            _log_failed = True
+            print(f"agvisor-mcp: cannot write AGVISOR_LOG {path}: {e}", file=sys.stderr)
+
+
+def _check_log():
+    """AGVISOR_LOG must be writable: checked when the server starts, not on the agent's first call."""
+    path = _env("LOG")
+    if path:
+        try:
+            os.close(os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600))
+        except OSError as e:
+            raise SystemExit(f"AGVISOR_LOG: cannot write {path}: {e}") from None
+
+
+def _audited(fn):
+    """`fn` as a tool that also writes its call to AGVISOR_LOG: tool, arguments (strings cut at _LOG_STR), the sandbox's name,
+    how long it took, and either what came back (cut at _LOG_OUT, with the exit code when the output ends in one) or the
+    exception. Without AGVISOR_LOG it is `fn` itself, called directly. Keeps the signature and docstring: that is the tool's schema."""
+    sig = inspect.signature(fn)
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kw):
+        if not _env("LOG"):
+            return fn(*args, **kw)
+        bound = sig.bind(*args, **kw)
+        bound.apply_defaults()
+        rec = {"tool": fn.__name__, "args": {k: _cut(v, _LOG_STR) if isinstance(v, str) else v for k, v in bound.arguments.items()}}
+        t0 = time.monotonic()
+        try:
+            out = fn(*args, **kw)
+        except BaseException as e:
+            _log({**rec, "sandbox": getattr(_sb, "name", None), "seconds": round(time.monotonic() - t0, 3),
+                  "error": _cut(f"{type(e).__name__}: {e}", _LOG_OUT)})
+            raise
+        code = re.search(r"\[exit (\d+)[;\]]", out[-80:]) if isinstance(out, str) else None
+        _log({**rec, "sandbox": getattr(_sb, "name", None), "seconds": round(time.monotonic() - t0, 3),
+              "exit": int(code.group(1)) if code else None, "result": _cut(out, _LOG_OUT) if isinstance(out, str) else None})
+        return out
+
+    return wrapper
+
+
+def _config():
+    """What the server was started with, for the log: everything the agent can't change, with no secret values (the names of
+    the variables in AGVISOR_ENV, the hosts of AGVISOR_INJECT)."""
+    inject, env, mounts = _inject(), _envvars(), _mounts()
+    return {"host": _env("HOST"), "image": _env("IMAGE"), "network": None if (_env("EGRESS") or inject) else _env("NETWORK", "none"),
+            "egress": [e.strip() for e in (_env("EGRESS") or "").split(",") if e.strip()] or None,
+            "inject_hosts": sorted(inject) if inject else None, "env_names": sorted(env) if env else None,
+            "mounts": mounts, "put_dir": _env("PUT_DIR"), "ports": _ports(), "name": _env("NAME"),
+            "cpus": float(_env("CPUS", 2)), "memory": _env("MEMORY", "2g"), "idle_ttl": int(_env("IDLE_TTL", 600)),
+            "lifetime": int(_env("LIFETIME", 3600)), "hardened": _hardened(), "pid": os.getpid()}
+
+
+def _hardened():
+    return _env("HARDENED", "0").lower() not in ("0", "false", "no")
 
 
 def _t(sb, seconds):  # exec() refuses a timeout that could outlive the idle watchdog: keep it 7 s under
@@ -140,7 +233,7 @@ def _get():
                 _env("IMAGE"), host=_env("HOST"), name=_env("NAME"),
                 **(net or {"network": _env("NETWORK", "none")}), ports=_ports(), env=_envvars(), mounts=_mounts(),
                 limits=Limits(cpus=float(_env("CPUS", 2)), memory=_env("MEMORY", "2g")),
-                idle_ttl=int(_env("IDLE_TTL", 600)), lifetime=int(_env("LIFETIME", 3600)))
+                idle_ttl=int(_env("IDLE_TTL", 600)), lifetime=int(_env("LIFETIME", 3600)), hardened=_hardened())
             try:
                 put = _put()
                 if put and sb.exec(f"[ -e {shlex.quote(put[1])} ]", timeout=_t(sb, 30), on_output=lambda _: None).returncode:
@@ -149,6 +242,7 @@ def _get():
                 sb.stop()
                 raise
             _sb = sb
+            _log({"event": "sandbox_created", "sandbox": getattr(sb, "name", None)})
         return _sb
 
 
@@ -380,37 +474,33 @@ def delete_snapshot(tag: str) -> str:
     return f"snapshot {tag} deleted"
 
 
+def _tools():
+    """The tool functions this configuration offers."""
+    tools = [run, write_file, read_file, edit_file, python, list_files, start_job, job_output, kill_job, reset, stats]
+    if _env("EGRESS") or _env("INJECT"):  # a sandbox with an allowlist: say what it refused
+        tools.append(egress_blocked)
+    if _ports():
+        tools.append(port)
+    if _env("NAME"):  # snapshots need a named sandbox
+        tools += [snapshot, restore, list_snapshots, delete_snapshot]
+    return tools
+
+
 def main():
     _put()  # a bad AGVISOR_PUT_DIR, AGVISOR_SNAPSHOTS, AGVISOR_INJECT, AGVISOR_ENV or AGVISOR_MOUNTS stops the server here
     _snapshots()
     _inject()
     _envvars()
     _mounts()
-    ports = _ports()
+    _ports()
+    _check_log()
     try:
         from mcp.server.mcpserver import MCPServer  # mcp 2.x: v1's FastMCP was renamed
     except ImportError:
         raise SystemExit("agvisor-mcp needs the mcp extra (mcp>=2): pip install 'agvisor[mcp]'")
     app = MCPServer("agvisor")
-    app.tool()(run)
-    app.tool()(write_file)
-    app.tool()(read_file)
-    app.tool()(edit_file)
-    app.tool()(python)
-    app.tool()(list_files)
-    app.tool()(start_job)
-    app.tool()(job_output)
-    app.tool()(kill_job)
-    app.tool()(reset)
-    app.tool()(stats)
-    if _env("EGRESS") or _env("INJECT"):  # a sandbox with an allowlist: say what it refused
-        app.tool()(egress_blocked)
-    if ports:
-        app.tool()(port)
-    if _env("NAME"):  # snapshots need a named sandbox
-        app.tool()(snapshot)
-        app.tool()(restore)
-        app.tool()(list_snapshots)
-        app.tool()(delete_snapshot)
+    for fn in _tools():
+        app.tool()(_audited(fn))
+    _log({"event": "server_start", "config": _config(), "tools": [fn.__name__ for fn in _tools()]})
     atexit.register(reset)  # ponytail: skipped on SIGKILL; idle_ttl/lifetime delete the container anyway
     app.run()  # stdio

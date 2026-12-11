@@ -596,7 +596,7 @@ def test_isolated_network():
 
 
 def test_egress_args():
-    for bad in ({"egress": []}, {"egress": ["*"]}, {"egress": ["a b"]}, {"egress": ["a,b"]}, {"egress": ["1.2.3.4/33"]},
+    for bad in ({"egress": []}, {"egress": ["!*"]}, {"egress": ["*", "!*"]}, {"egress": ["a b"]}, {"egress": ["a,b"]}, {"egress": ["1.2.3.4/33"]},
                 {"egress": ["x.org:0"]}, {"egress": ["x.org:99999"]}, {"egress": ["x.org:"]}, {"egress": ["::1"]},
                 {"egress": ["x.org"], "network": "none"}, {"egress": ["x.org"], "gui": True}):
         try:
@@ -2741,7 +2741,7 @@ def test_egress_policy():
             p.edit([("allow", "example.com"), ("deny", "example.com")], path, os.getpid())  # twice in one go
             assert read()[-1] == "!example.com" and "example.com" not in read() and len(hups) == 3
             before = Path(path).read_text()
-            for ops in ([("allow", "a b")], [("allow", "x.org:0")], [("allow", "*")], [("frob", "x.org")], [("allow", "ok.org"), ("allow", "")]):
+            for ops in ([("allow", "a b")], [("allow", "x.org:0")], [("deny", "*")], [("frob", "x.org")], [("allow", "ok.org"), ("allow", "")]):
                 try:
                     p.edit(ops, path, os.getpid())
                 except ValueError:
@@ -2824,7 +2824,7 @@ def test_egress_live_reload():
         assert await ping(port, target, auth)
 
         # a bad file (someone wrote to it by hand, then HUP): the old rules stay, the sandbox is neither opened nor shut
-        Path(rules).write_text("*\n")  # not an entry
+        Path(rules).write_text("x.org:0\n")  # not an entry
         proc.send_signal(signal.SIGHUP)
         await asyncio.sleep(0.5)
         assert await ping(port, target, auth)
@@ -2919,7 +2919,7 @@ def test_egress_live_control():
                 assert sb.egress_denied() == []
 
                 n = len(calls)
-                for bad in ((), ("a b",), ("x.org:0",), ("*",), ("ok.org", ""), ("!x.org",)):
+                for bad in ((), ("a b",), ("x.org:0",), ("ok.org", ""), ("!x.org",)):
                     for fn in (sb.allow, sb.deny):
                         try:
                             fn(*bad)
@@ -2947,14 +2947,14 @@ def test_egress_live_control():
 
                 # a bad rules file (the editor refuses it before anything is written): ValueError comes out as a RuntimeError, file intact
                 before = rules.read_text()
-                rules.write_text("pypi.org\n*\n")  # corrupted behind our back
+                rules.write_text("pypi.org\nx.org:0\n")  # corrupted behind our back
                 try:
                     sb.allow("x.org")
                 except RuntimeError as e:
                     assert "agvisor egress" in str(e)
                 else:
                     raise AssertionError("an invalid rules file must not be rewritten into a valid-looking one")
-                assert rules.read_text() == "pypi.org\n*\n"
+                assert rules.read_text() == "pypi.org\nx.org:0\n"
                 rules.write_text(before)
         finally:
             signal.signal(signal.SIGHUP, old)
@@ -3061,6 +3061,277 @@ def test_egress_cli_and_mcp():
     assert not hasattr(m, "allow") and not hasattr(m, "deny")  # nothing in the server's own namespace that could be registered as a tool
 
 
+def test_egress_any():
+    from agvisor import egress_proxy as p
+
+    allow, deny = p.parse_policy(["*", "!admin.x.org", "!8.8.8.8"])
+    ok = lambda h, port=443: p.check(allow, deny, h, port)
+    assert ok("anything.org") == "name" and ok("anything.org", 80) == "name"
+    assert not ok("anything.org", 22) and not ok("anything.org", 8080)  # 80 and 443, like any entry without a port
+    assert not ok("admin.x.org") and not ok("8.8.8.8") and ok("8.8.4.4") == "net" and ok("2606:4700:4700::1111") == "net"
+    for private in ("10.0.0.5", "172.16.0.1", "192.168.1.1", "127.0.0.1", "169.254.169.254", "100.64.0.1", "::1", "fd00::1", "fe80::1"):
+        assert not ok(private) and not ok(private, 80), private  # the proxy is open to the internet, not to the docker host or the cloud
+    assert p.check(*p.parse_policy(["*:*"]), "x.org", 22) == "name" and p.check(*p.parse_policy(["*:8080"]), "x.org", 8080) == "name"
+    assert p.check(*p.parse_policy(["*:8080"]), "x.org", 443) is None
+    assert p.check(*p.parse_policy(["*", "10.0.0.5"]), "10.0.0.5", 443) == "net"  # a private address still takes an entry that says so
+    for bad in ("!*", "!*:*", "!*:443", "*.*", "**"):
+        try:
+            p.parse_policy([bad])
+        except ValueError:
+            continue
+        raise AssertionError(f"accepted {bad!r}")
+    Sandbox(egress=["*"])
+    Sandbox(egress=["*", "!admin.x.org"])
+    assert [r[0] for r in p.parse_rules(["*", "x.org", "10.0.0.0/8"])] == ["any", "name", "net"]
+
+    # edit(): `*` can be allowed on a running proxy, and can't be denied
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "rules")
+        Path(path).write_text("pypi.org\n")
+        import signal
+        old = signal.signal(signal.SIGHUP, lambda *_: None)
+        try:
+            p.edit([("allow", "*")], path, os.getpid())
+            assert Path(path).read_text().split() == ["pypi.org", "*"]
+            try:
+                p.edit([("deny", "*")], path, os.getpid())
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("denied *")
+            assert Path(path).read_text().split() == ["pypi.org", "*"]
+        finally:
+            signal.signal(signal.SIGHUP, old)
+
+
+def test_egress_seen():
+    logs = ("allow pypi.org 443\nallow pypi.org 443\ndeny 169.254.169.254 80\nallow files.pythonhosted.org 443\n"
+            "fail down.org 443 [Errno 111] Connection refused\nreload 1 allow 0 deny\nallow example.org 8080\njunk\n"
+            "allow x.org notaport\nallow pypi.org 80\ndeny evil.org 443\n")
+    state = {"fail": None}
+
+    def docker(cmd, **kw):
+        if state["fail"]:
+            return subprocess.CompletedProcess(cmd, 1, "", state["fail"])
+        if cmd[1:3] == ["logs", "agvisor_proxy_x"]:
+            return subprocess.CompletedProcess(cmd, 0, logs, "")
+        if cmd[1:] == ["exec", "-i", "agvisor_proxy_x", "cat", "/run/agvisor/rules"]:
+            return subprocess.CompletedProcess(cmd, 0, "*\n!evil.org\n", "")
+        raise AssertionError(f"unexpected docker call {cmd}")
+
+    sb = Sandbox(name="x", egress=["*", "!evil.org"])
+    with mock.patch("agvisor.sandbox.subprocess.run", docker):
+        # connected or tried, in the order it first did, one entry per port; a refusal is not "seen"
+        assert sb.egress_seen() == ["pypi.org:443", "files.pythonhosted.org:443", "down.org:443", "example.org:8080", "pypi.org:80"]
+        assert sb.egress_denied() == ["169.254.169.254:80", "evil.org:443"]
+        # the point of it: what it returns is valid egress=, entry for entry
+        Sandbox(egress=sb.egress_seen())
+        state["fail"] = "Error response from daemon: No such container: agvisor_proxy_x"
+        try:
+            sb.egress_seen()
+        except SandboxGone as e:
+            assert "egress proxy" in str(e)
+        else:
+            raise AssertionError("a gone proxy must raise SandboxGone")
+    try:
+        Sandbox().egress_seen()
+    except ValueError as e:
+        assert "egress" in str(e)
+    else:
+        raise AssertionError("no proxy: a ValueError")
+
+
+def test_hardened():
+    a = Sandbox(hardened=True).run_args()
+    assert "--cap-drop=ALL" in a and "--security-opt=no-new-privileges" in a
+    assert a.index("--cap-drop=ALL") < a.index("ubuntu:24.04") and a.index("--security-opt=no-new-privileges") < a.index("ubuntu:24.04")
+    assert {"--runtime=runsc", "--init", "--entrypoint="} <= set(a)  # nothing else changes
+    plain = Sandbox().run_args()
+    assert not any(x.startswith(("--cap-", "--security-opt")) for x in plain) and not Sandbox().hardened
+    assert [x for x in Sandbox(name="n", hardened=True).run_args() if x not in Sandbox(name="n").run_args()] == ["--cap-drop=ALL", "--security-opt=no-new-privileges"]
+    try:
+        Sandbox(gui=True, hardened=True)
+    except ValueError as e:
+        assert "headless" in str(e)
+    else:
+        raise AssertionError("a --privileged desktop can't be hardened")
+    calls, run = fake_docker(inspect_out="false\n")
+    with mock.patch("agvisor.sandbox.subprocess.run", run):
+        sb = create_sandbox(hardened=True)
+        sb.stop()
+    assert "--cap-drop=ALL" in next(c for c in calls if c[1:3] == ["run", "-d"])
+
+
+def test_fork():
+    existing = {"agvisor_snap_proj.base", "agvisor-proj", "agvisor-taken"}
+    calls, inputs = [], {}
+
+    def run(cmd, **kw):
+        calls.append(cmd)
+        inputs[len(calls) - 1] = kw.get("input")
+        if cmd[1:3] == ["volume", "inspect"] and cmd[-1] not in existing:
+            return subprocess.CompletedProcess(cmd, 1, "", "no such volume")
+        if cmd[1:3] == ["volume", "create"]:
+            existing.add(cmd[-1])
+        out = {"inspect": "false\n"}.get(cmd[1], "")
+        if cmd[1:3] == ["volume", "inspect"]:
+            out = "u42\n"  # the owner label: every volume here is u42's
+        bad = cmd[1:3] == ["run", "--rm"] and state["copy_fails"]
+        return subprocess.CompletedProcess(cmd, 1 if bad else 0, out, "disk full" if bad else "")
+
+    state = {"copy_fails": False}
+    parent = Sandbox(name="proj", owner="u42", image="alpine", limits=Limits(cpus=1, memory="512m"), env={"A": "b"}, hardened=True)
+    with mock.patch("agvisor.sandbox.subprocess.run", run):
+        child = parent.fork("base")
+        assert child is not parent and child._running and not parent._running
+        assert re.fullmatch(r"agvisor-proj-f[0-9a-f]{6}", child.name) and child.persistent and child.owner == "u42"
+        start = next(i for i, c in enumerate(calls) if c[1:3] == ["run", "-d"])
+        r = calls[start]
+        assert f"--name={child.name}" in r and f"--volume={child.name}:/workspace" in r and "alpine" in r  # its own container and volume
+        assert "--memory=512m" in r and "--cpus=1" in r and "--cap-drop=ALL" in r  # the parent's settings
+        assert "A=b" in inputs[start]
+        cp = next(c for c in calls if c[1:3] == ["run", "--rm"])  # the copy: snapshot in (read-only), the child's volume out
+        assert "--volume=agvisor_snap_proj.base:/from:ro" in cp and f"--volume={child.name}:/to" in cp and "--network=none" in cp
+        assert any(c[1:3] == ["volume", "create"] and "--label=agvisor.owner=u42" in c and c[-1] == child.name for c in calls)
+        # the parent is not touched: not frozen, not stopped, not copied over, its snapshot kept
+        assert not any(c[1] in ("pause", "unpause") or (c[1] in ("rm", "stop") and "agvisor-proj" in c) for c in calls)
+        assert not any(c[1:3] == ["volume", "rm"] for c in calls) and "agvisor-proj" not in cp[-6:-1]
+        assert not any(f"--volume=agvisor-proj:/to" in c for c in calls)
+
+        assert parent.fork("base", name="try-1").name == "agvisor-try-1"
+        long_name = Sandbox(name="x" * 63, owner="u42")
+        existing.add("agvisor_snap_" + "x" * 63 + ".base")
+        assert len(long_name.fork("base").name) <= len("agvisor-") + 63  # the suffix doesn't push it over the name limit
+
+        # refused before anything is made or wiped
+        calls.clear()
+        for args, kw, err in ((("nope",), {}, "no snapshot"), (("base",), {"name": "taken"}, "exists"), (("base",), {"name": "a b"}, "invalid name"),
+                              (("base",), {"name": "agvisor-proj"[:0] + "proj"}, "exists"), (("a b",), {}, "invalid snapshot tag")):
+            try:
+                parent.fork(*args, **kw)
+            except ValueError as e:
+                assert err in str(e), (args, kw, e)
+                continue
+            raise AssertionError(f"fork{args}{kw} was accepted")
+        # the parent's own volume is `create`d again (a no-op that checks its owner); no other volume, no container
+        assert not any(c[1] in ("run", "rm") or (c[1:3] == ["volume", "create"] and c[-1] != "agvisor-proj") for c in calls)
+        try:
+            Sandbox().fork("base")
+        except ValueError as e:
+            assert "named sandbox" in str(e)
+        else:
+            raise AssertionError("an anonymous sandbox has no snapshots to fork")
+
+        # the copy dies: the half-made volume is removed, the parent's snapshot is not, and the error comes out
+        calls.clear()
+        state["copy_fails"] = True
+        try:
+            parent.fork("base", name="doomed")
+        except RuntimeError as e:
+            assert "disk full" in str(e)
+        else:
+            raise AssertionError("swallowed a failed copy")
+        assert calls[-1][1:] == ["volume", "rm", "-f", "agvisor-doomed"] and not any("agvisor_snap_proj.base" in c for c in calls if c[1:3] == ["volume", "rm"])
+        assert not any(c[1:3] == ["run", "-d"] for c in calls)  # never started
+
+
+def test_learn_hardened_cli_and_mcp():
+    import asyncio
+
+    from agvisor import aio, cli, mcp_server as m
+
+    def main(*argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                rc = cli.main(list(argv))
+            except SystemExit as e:
+                rc = e.code
+        return rc, out.getvalue(), err.getvalue()
+
+    class Fake(Sandbox):
+        def egress_seen(self):
+            return ["pypi.org:443", "files.pythonhosted.org:443"]
+
+        def egress_denied(self):
+            return ["evil.org:443"]
+
+        def egress_rules(self):
+            return ["*"]
+
+    with mock.patch("agvisor.cli.list_sandboxes", lambda *a, **kw: [_running(Fake(name="a"))]):
+        assert main("egress", "agvisor-a", "--seen") == (0, "pypi.org:443\nfiles.pythonhosted.org:443\n", "")
+        assert main("egress", "agvisor-a", "--denied") == (0, "evil.org:443\n", "")
+        assert main("egress", "agvisor-a") == (0, "*\n", "")
+        assert main("egress", "agvisor-a", "--seen", "--denied")[0] == 2  # one question at a time
+
+    # run --learn / --hardened
+    log = []
+
+    class Box:
+        seen = ["pypi.org:443"]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            log.append("stop")
+
+        def exec(self, cmd, timeout, on_output):
+            log.append(("exec", cmd))
+            return subprocess.CompletedProcess([], 3, "", "")
+
+        def egress_seen(self):
+            return self.seen
+
+    def create(image, **kw):
+        log.append(("create", kw["egress"], kw["inject"], kw["hardened"]))
+        return Box()
+
+    with mock.patch("agvisor.cli.create_sandbox", create), mock.patch.dict(os.environ, {"TOK": "x"}):
+        assert main("run", "img", "--learn", "--", "pip", "install", "six") == (3, "", "agvisor: the command reached 1 host(s); as an allowlist:\npypi.org:443\n")
+        assert log == [("create", ["*"], None, False), ("exec", "pip install six"), "stop"]  # open (and logged), its code kept
+        log.clear()
+        Box.seen = []
+        assert main("run", "img", "--learn", "--", "true")[2] == "agvisor: the command reached no host\n"
+        log.clear()
+        assert main("run", "img", "--learn", "--inject", "api.x.com:Authorization=TOK", "--", "x")[0] == 3 and log[0][1:3] == (["*"], {"api.x.com": {"Authorization": "x"}})
+        log.clear()
+        assert main("run", "img", "--learn", "--egress", "pypi.org", "--", "x")[0] == 2 and not log  # two answers to the same question
+        assert main("run", "img", "--hardened", "--", "x")[0] == 3 and log[0] == ("create", None, None, True)
+        log.clear()
+        assert main("run", "img", "--", "x")[2] == "" and log[0] == ("create", None, None, False)  # off unless asked, silent without --learn
+
+    # MCP: AGVISOR_HARDENED, and `*` in AGVISOR_EGRESS goes through as any other entry
+    made = {}
+
+    class Box2:
+        def stop(self):
+            pass
+
+    def create2(image, **kw):
+        made.update(kw)
+        return Box2()
+
+    for value, want in (("1", True), ("true", True), ("0", False), ("false", False), ("", False)):
+        m._sb = None
+        made.clear()
+        with mock.patch.object(m, "create_sandbox", create2), mock.patch.dict(os.environ, {"AGVISOR_HARDENED": value, "AGVISOR_EGRESS": "*, !x.org"}):
+            m._get()
+            assert made["hardened"] is want and made["egress"] == ["*", "!x.org"], (value, made)
+            assert m._config()["hardened"] is want
+    m._sb = None
+
+    # aio
+    async def scenario():
+        sb = aio.AsyncSandbox.of(Sandbox(name="b", egress=["*"]))
+        docker = lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "*\n" if cmd[1] == "exec" else "allow pypi.org 443\n", "")
+        with mock.patch("agvisor.sandbox.subprocess.run", docker):
+            assert await sb.egress_seen() == ["pypi.org:443"]
+    asyncio.run(scenario())
+    assert aio.AsyncSandbox.fork.__name__ == "fork" and aio.AsyncSandbox("python:3.12-slim", hardened=True)._obj.hardened
+
+
 def test_skill_frontmatter_is_strict_yaml():
     # Claude Code and OpenCode forgive a bare `: ` inside a value; VS Code's strict YAML parser rejects the skill
     path = Path(__file__).parent.parent / ".claude/skills/agvisor/SKILL.md"
@@ -3130,5 +3401,10 @@ if __name__ == "__main__":
     test_egress_live_reload()
     test_egress_live_control()
     test_egress_cli_and_mcp()
+    test_egress_any()
+    test_egress_seen()
+    test_hardened()
+    test_fork()
+    test_learn_hardened_cli_and_mcp()
     test_skill_frontmatter_is_strict_yaml()
     print("ok")
