@@ -54,6 +54,29 @@ export const pages: Page[] = [
     blurb: 'What each release added, and what was checked on real gVisor.',
     readme: '#readme',
     body: [
+      { h: '0.3.0' },
+      { p: '*December 12, 2026.* A real terminal inside the sandbox, forks from the present, and a way to find and revive sandboxes.' },
+      {
+        ul: [
+          '**Interactive terminals.** `sb.pty()` runs a shell, or any command, with a real TTY: `write()`, `read()`, `resize()`, `wait()`, `kill()`. For a REPL, `psql`, `gdb`, `top`. `agvisor shell NAME` opens one from your own terminal.',
+          '**Forks from now, and many at once.** `sb.fork()` forks the sandbox as it is, no snapshot to name; `sb.fork(count=5)` makes five side by side. All or nothing. Disk only: processes and memory are not copied.',
+          '**Metadata and filters.** `metadata={"task": "42"}` on `create_sandbox`, then `list_sandboxes(metadata=..., state=...)` and `agvisor ls --meta task=42 --state running`.',
+          '**`auto_resume=True`.** `exec()` unpauses a paused sandbox, or restarts a gone named one on its volume, before it runs the command. A command the container lost midway is never run twice.',
+          '**`wait_for(cmd)` and `wait_for_port(port)`.** Block until a command exits 0, or until a server inside listens.',
+        ],
+      },
+      {
+        ul: [
+          '**Learn the allowlist.** `egress=["*"]` lets every public host through and logs it; `sb.egress_seen()` is then the list for `egress=` next time. `agvisor run --learn` does it for one command.',
+          '**`hardened=True`.** Every Linux capability dropped and none to gain, on top of gVisor.',
+          '**`fork(tag)`.** A new named sandbox from a snapshot, with the parent’s image, limits, network and env.',
+        ],
+      },
+      {
+        code: 'from agvisor import create_sandbox\n\nwith create_sandbox("python:3.12-slim", name="job", metadata={"task": "42"}, auto_resume=True) as sb:\n    with sb.pty() as t:                 # a shell with a TTY\n        t.write("python3\\n")\n        t.write("print(6 * 7)\\n")\n        print(t.read(timeout=2).decode())\n    tries = sb.fork(count=3)            # three copies of /workspace as it is now',
+        file: 'agent.py',
+      },
+      { note: 'Checked on real gVisor (GitHub’s Ubuntu runner): each feature above has a test in CI. Not run: any of this over `host="ssh://..."`.' },
       { h: '0.2.0' },
       { p: '*November 29, 2026.* Sandboxes you can steer while they run: change their network rules, freeze them, show them files, and see what the agent did.' },
       {
