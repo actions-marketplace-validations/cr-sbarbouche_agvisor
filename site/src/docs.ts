@@ -665,7 +665,7 @@ token = sb.desktop_token(bytes.fromhex(os.environ["AGVISOR_KEY"]), ttl=60)  # se
       { p: 'The action installs `runsc` on a GitHub-hosted `ubuntu-latest` runner, copies the job’s files into `/workspace`, runs your script there and fails the step with the script’s exit code.' },
       {
         code: `- uses: actions/checkout@v7
-- uses: cr-sbarbouche/agvisor@v0.2.0
+- uses: cr-sbarbouche/agvisor@v0.3.0
   env:
     ANTHROPIC_KEY: \${{ secrets.ANTHROPIC_API_KEY }}
   with:
@@ -700,12 +700,12 @@ token = sb.desktop_token(bytes.fromhex(os.environ["AGVISOR_KEY"]), ttl=60)  # se
     runs-on: [self-hosted, gvisor]
     steps:
       - uses: actions/checkout@v7
-      - uses: cr-sbarbouche/agvisor@v0.2.0
+      - uses: cr-sbarbouche/agvisor@v0.3.0
         with: {image: "python:3.12-slim", run: "python agent.py"}`,
         file: '.github/workflows/agent.yml',
       },
       { p: 'Or drive the machine over ssh from a disposable runner with `host:`, so only the sandbox runs on your VM:' },
-      { code: '- uses: cr-sbarbouche/agvisor@v0.2.0\n  with: {host: "ssh://ci@vm.example.com", image: "python:3.12-slim", run: "python agent.py"}', file: '.github/workflows/agent.yml' },
+      { code: '- uses: cr-sbarbouche/agvisor@v0.3.0\n  with: {host: "ssh://ci@vm.example.com", image: "python:3.12-slim", run: "python agent.py"}', file: '.github/workflows/agent.yml' },
       { note: 'Whoever holds that ssh key can run docker on the VM, which is root there. Give it a VM of its own and a key used for nothing else, and keep ssh off the open internet. On a persistent self-hosted runner, don’t take pull requests from forks.', warn: true },
     ],
   },
