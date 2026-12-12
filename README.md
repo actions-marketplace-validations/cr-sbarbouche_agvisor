@@ -152,11 +152,25 @@ with create_sandbox("python:3.12", name="repo") as sb:
             t.delete()
 ```
 
-`fork(tag, name=None)` makes a new, started, named sandbox whose `/workspace` is a copy of snapshot `tag`, with the parent's image, limits, network, egress, env, mounts, `hardened` and owner. The parent isn't touched: it need not be running, isn't paused, and keeps its snapshot. Each fork is a sandbox of its own: `stop()` keeps its files, `delete()` erases them, it can take snapshots, and `list_sandboxes()` shows it. Deleting the parent does not delete its forks.
+`fork(tag, name=None, count=None)` makes a new, started, named sandbox whose `/workspace` is a copy of snapshot `tag`, with the parent's image, limits, network, egress, env, mounts, `hardened` and owner. The parent isn't touched: it need not be running, isn't paused, and keeps its snapshot. Each fork is a sandbox of its own: `stop()` keeps its files, `delete()` erases them, it can take snapshots, and `list_sandboxes()` shows it. Deleting the parent does not delete its forks.
 
+- `fork()` with no tag forks the sandbox as it is now: it takes a snapshot of its own (paused for the copy, like `snapshot()`), forks from it, and removes it again. `fork(count=3)` makes three at once, up to four copies side by side, and returns a list (1 to 20; all or nothing: if one copy fails the others are deleted and the error is raised). `name` names one fork, so not with `count`.
 - `name` defaults to the parent's name plus `-f` and six hex digits; `ValueError` for a name that is taken (it never overwrites a sandbox), a bad name or a snapshot that doesn't exist.
 - Each fork costs a copy of the snapshot's disk, made in a throwaway gVisor container like `restore()`'s (it needs `sh`, `rm`, `cp` in the image). Only `/workspace` is forked: not processes, memory, or what lives outside it (see *Not kept* above).
 - A fork has the parent's creation-time settings: `egress` is the list the parent was made with, not the rules after an `allow()`. `tests/test_gvisor_fork.py` runs it against real gVisor.
+
+### Finding sandboxes, and bringing them back
+
+```python
+sb = create_sandbox("python:3.12", name="job-42", metadata={"task": "42", "team": "red"}, auto_resume=True)
+list_sandboxes(metadata={"team": "red"})                 # handles of the sandboxes that have all these pairs; sb.metadata is the dict
+list_sandboxes(state=("running", "paused"))              # "running", "paused" or "stopped"; combine with owner= and metadata=
+```
+
+`metadata` is up to 20 pairs (a key like a name, a value of 1-256 characters), stored as one docker label. Anyone who can run docker on the host reads it, and so does `ps` there: keep secrets out. It is fixed at creation, and forks keep their parent's. `agvisor ls --meta task=42 --state running` filters from a shell.
+
+`auto_resume=True` makes `exec()` (so `put()`, `get()`, `spawn()`, `python()`, `wait_for()`) bring the sandbox back first when it is paused (unpaused) or, for a named one, gone (a new container on the same volume: the same state as `create_sandbox(name=...)` again, so processes and anything outside `/workspace` are lost). It never undoes `stop()` or `delete()`, and a command the container lost midway is not run a second time: that raises `SandboxGone` (`e.lost_command` is `True`) and the next call finds a fresh sandbox. Without it `exec()` raises `SandboxGone` or `SandboxPaused`, which an agent loop can tell from a failed command. `lifetime` and `idle_ttl` start again with the new container.
+
 
 ### Limiting outbound traffic
 
@@ -293,10 +307,11 @@ For what `exec()` can't do: a REPL, `psql`, `gdb`, `top`, a program that prompts
 ```python
 with create_sandbox("python:3.12-slim", ports=[8000], lifetime=3600) as sb:
     sb.spawn("python3 -m http.server 8000")                  # a dev server, or anything that listens
+    sb.wait_for_port(8000, timeout=30)                       # until it accepts connections (TimeoutError otherwise)
     print(f"http://127.0.0.1:{sb.port(8000)}")               # the same server, from this machine
 ```
 
-`ports=` publishes each container port on a random free port of `127.0.0.1` on the docker host, never on its other addresses; `sb.port(8000)` says which. It is fixed when the sandbox is made, and a resumed sandbox keeps the ports of its first start. It needs a network the host can reach into: headless, `network="bridge"` or `"isolated"` (a sandbox on `"none"`, or behind `egress=` / `inject=`, has no way in). With `host="ssh://..."` the port is on that machine's loopback: `ssh -L 8000:127.0.0.1:<port> user@vm`. `idle_ttl` counts `exec()` calls, not connections, so give a sandbox you are browsing a `lifetime`. `tests/test_gvisor_ports.py` runs this against real gVisor.
+`wait_for(cmd, timeout=60, interval=1)` runs a command inside until it exits 0 (`wait_for("[ -e /workspace/ready ]")`, `wait_for("curl -fs localhost:3000/health")`) in one `exec()`; `wait_for_port` reads `/proc/net/tcp`, so the image needs no `curl` or `nc`. `ports=` publishes each container port on a random free port of `127.0.0.1` on the docker host, never on its other addresses; `sb.port(8000)` says which. It is fixed when the sandbox is made, and a resumed sandbox keeps the ports of its first start. It needs a network the host can reach into: headless, `network="bridge"` or `"isolated"` (a sandbox on `"none"`, or behind `egress=` / `inject=`, has no way in). With `host="ssh://..."` the port is on that machine's loopback: `ssh -L 8000:127.0.0.1:<port> user@vm`. `idle_ttl` counts `exec()` calls, not connections, so give a sandbox you are browsing a `lifetime`. `tests/test_gvisor_ports.py` runs this against real gVisor.
 
 ### Python sessions
 

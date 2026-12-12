@@ -19,6 +19,7 @@ import tarfile
 import tempfile
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -26,6 +27,10 @@ from . import _ca, egress_proxy
 from .desktop import GUI_HOME, GUI_IMAGE, GUI_USER, RDP_PORT, make_token
 from .limits import Limits
 
+_MAX_FORKS = 20  # fork(count=): each is a copy of the data dir
+_FORK_WORKERS = 4  # copies running side by side: more would just fight over the host's disk
+_META = "agvisor.meta"  # the label that holds metadata=, as one line of JSON
+_META_KEY = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}"
 _ID = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}"  # name= and owner=: they end up in --name, --volume and --label
 _TAG = r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}"  # snapshot tag: no '.', so a snapshot's volume name splits unambiguously into name.tag
 _KEEP = 100_000  # exec(on_output=) keeps only this many trailing characters: the rest already went to on_output
@@ -147,10 +152,25 @@ def _mount_paths(mounts):
     return out
 
 
+def _check_metadata(metadata):
+    """metadata={key: text} checked, and returned as a copy: up to 20 pairs, a key like a name, a value of 1-256 characters."""
+    if not isinstance(metadata, dict) or not metadata or len(metadata) > 20:
+        raise ValueError("metadata must be a dict of 1 to 20 pairs {key: text}")
+    for k, v in metadata.items():
+        if not isinstance(k, str) or not re.fullmatch(_META_KEY, k):
+            raise ValueError(f"invalid metadata key {k!r}: letters, digits, '_', '.', '-' only (max 63)")
+        if not isinstance(v, str) or not 0 < len(v) <= 256 or "\0" in v:
+            raise ValueError(f"metadata {k}: the value must be text of 1 to 256 characters")
+    return dict(metadata)
+
+
 class SandboxGone(RuntimeError):
     """exec() found the container dead or deleted: killed for going over memory/pids, expired (lifetime/idle_ttl), or
     removed. It is not a failed command. Named sandboxes: create_sandbox(name=...) again gives a fresh container on
-    the same volume."""
+    the same volume (or make it with auto_resume=True, which does that by itself). `lost_command` is True when the
+    container went while the command was running: it may have done part of its work."""
+
+    lost_command = False
 
 
 class SandboxPaused(RuntimeError):
@@ -320,8 +340,10 @@ class Sandbox:
 
     def __init__(self, image=None, *, gui=False, limits=Limits(), network="bridge", lifetime=None,
                  idle_ttl=None, name=None, owner=None, host=None, runtime="runsc", egress=None, inject=None, ports=None,
-                 env=None, renewable=False, mounts=None, hardened=False):
+                 env=None, renewable=False, mounts=None, hardened=False, metadata=None, auto_resume=False):
         self.gui, self.limits, self.network, self.lifetime, self.host = gui, limits, network, lifetime, host
+        self.metadata = _check_metadata(metadata) if metadata is not None else {}
+        self.auto_resume = bool(auto_resume)
         self.idle_ttl, self.runtime = idle_ttl, runtime
         # strict like `name`: it ends up in --runtime=. And never plain runc for a gui: it is run --privileged
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", runtime) or (gui and runtime in _RUNC):
@@ -379,6 +401,7 @@ class Sandbox:
         self.data_dir = (GUI_HOME if gui else "/workspace") if self.persistent else None  # survives stop()
         self.rdp_port = self.password = None  # set by start() when gui; user is GUI_USER
         self._running = False
+        self._stopped = False  # stop() was called: auto_resume must not bring back what its owner removed
         self._paused = False  # pause() and resume() keep it; list_sandboxes() sets it from docker's state
 
     def _docker(self, *args, input=None, check=True):
@@ -418,6 +441,8 @@ class Sandbox:
             a += ["--cap-drop=ALL", "--security-opt=no-new-privileges"]
         if self.owner:
             a.append(f"--label=agvisor.owner={self.owner}")
+        if self.metadata:  # one label, one line of JSON: list_sandboxes() reads it back whole
+            a.append(f"--label={_META}={json.dumps(self.metadata, separators=(',', ':'), sort_keys=True)}")
         if self.persistent:
             a.append(f"--label=agvisor.name={self.name.removeprefix('agvisor-')}")
         if self.egress:
@@ -589,6 +614,7 @@ class Sandbox:
     def start(self):
         if self._running:  # create_sandbox() already started it, then `with` calls start() again
             return self
+        self._stopped = False
         if self.persistent:
             self._claim_volume()  # before anything can re-attach to, or remove, someone else's container
         resumed = self._left_running()  # limits/image args are ignored then: they were fixed at creation
@@ -656,7 +682,34 @@ class Sandbox:
         `env={NAME: value}` adds variables for this command only (they go through a private file, not a command line,
         so a secret doesn't show in `ps`); `cwd` is the absolute directory to start in.
         That needs GNU `timeout`, i.e. a Debian/Ubuntu-based image. Alpine's busybox returns 143 instead and kills
-        only the shell: the children of a compound command (`a; b`) keep running."""
+        only the shell: the children of a compound command (`a; b`) keep running.
+        With auto_resume=True a sandbox that is paused, or gone (named ones: a new container on the same volume), is
+        brought back and the command runs then. A command lost midway is not run again: that raises SandboxGone, and the
+        next call finds a fresh sandbox."""
+        kw = dict(input=input, timeout=timeout, on_output=on_output, env=env, cwd=cwd)
+        try:
+            return self._exec(cmd, **kw)
+        except (SandboxGone, SandboxPaused) as e:
+            if not self._revive(e):
+                raise
+            return self._exec(cmd, **kw)
+
+    def _revive(self, err):
+        """auto_resume: undo what exec() found (a freeze, or a container that never ran the command) so it can be tried
+        again. False = leave it: not asked for, stop() was called, the command was lost midway, or an anonymous sandbox has
+        nothing to come back to."""
+        if not self.auto_resume or self._stopped or getattr(err, "lost_command", False):
+            return False
+        if isinstance(err, SandboxPaused):
+            self.resume()
+        elif self.persistent:
+            self._running = False
+            self.start()
+        else:
+            return False
+        return True
+
+    def _exec(self, cmd, *, input, timeout, on_output, env, cwd):
         if self.idle_ttl:
             if timeout + 6 >= self.idle_ttl:  # +5 = the kill grace below, +1 = the watchdog compares whole seconds
                 raise ValueError(f"timeout={timeout}s must stay below idle_ttl={self.idle_ttl}s, "
@@ -679,7 +732,9 @@ class Sandbox:
         msg = msg.lower()
         if r.returncode in (1, 128) and ("waitpid" in msg or "error response from daemon" in msg
                                          and ("is not running" in msg or "no such container" in msg)):
-            raise SandboxGone(f"{self.name} is gone: {msg.strip()[-300:]}")
+            err = SandboxGone(f"{self.name} is gone: {msg.strip()[-300:]}")
+            err.lost_command = "waitpid" in msg
+            raise err
         if r.returncode == 1 and "error response from daemon" in msg and "is paused" in msg:  # docker: "Container ... is paused, unpause the container before exec"
             raise SandboxPaused(f"{self.name} is paused: resume() it first")
         return r
@@ -702,6 +757,27 @@ class Sandbox:
         if r.returncode:
             raise RuntimeError(f"spawn failed (exit {r.returncode}): {r.stderr.strip()[-300:]}")
         return job
+
+    def wait_for(self, cmd, *, timeout=60, interval=1):
+        """Run `cmd` (a shell command line, as for exec()) every `interval` seconds inside until it exits 0: a server that is
+        still starting, a file that has to appear (`wait_for("[ -e /workspace/ready ]")`), a page that must answer
+        (`wait_for("curl -fs localhost:3000/health")`). TimeoutError after `timeout` seconds. It is one exec(), so cheap over
+        ssh, and `timeout + 5` must stay under idle_ttl."""
+        if not all(isinstance(n, (int, float)) and n > 0 for n in (timeout, interval)):
+            raise ValueError("timeout and interval must be numbers > 0")
+        r = self.exec(f"end=$(( $(date +%s) + {math.ceil(timeout)} )); until sh -c {shlex.quote(cmd)} >/dev/null 2>&1; do "
+                      f"[ $(date +%s) -lt $end ] || exit 124; sleep {interval}; done", timeout=math.ceil(timeout) + 5)
+        if r.returncode == 124:
+            raise TimeoutError(f"{cmd!r} still failing after {timeout} s")
+        if r.returncode:
+            raise RuntimeError(f"wait_for failed (exit {r.returncode}): {r.stderr.strip()[-300:]}")
+
+    def wait_for_port(self, port, *, timeout=60):
+        """Block until something inside listens on TCP `port` (a dev server started with spawn()); TimeoutError after
+        `timeout` seconds. Reads /proc/net/tcp, so the image needs no curl or nc."""
+        if type(port) is not int or not 0 < port < 65536:
+            raise ValueError(f"port must be a whole number from 1 to 65535, got {port!r}")
+        self.wait_for(f"grep -qE ':{port:04X} [0-9A-F:]+ 0A' /proc/net/tcp /proc/net/tcp6", timeout=timeout, interval=0.5)
 
     def pty(self, cmd=None, *, size=(24, 80), env=None, cwd=None):
         """An interactive terminal: a Pty running `cmd` (a shell command line; default `bash`, else `sh`) with a TTY, for
@@ -864,7 +940,7 @@ class Sandbox:
         self._docker("rm", "-f", self.name, check=False)
         if self._has_egress:
             self._egress_down()
-        self._running = False
+        self._running, self._stopped = False, True
 
     def delete(self):
         """stop() and also erase the persistent data and its snapshots, so create_sandbox(name=...) starts from scratch."""
@@ -1041,21 +1117,58 @@ class Sandbox:
         self._copy(snap, self.name)
         return self.start()
 
-    def fork(self, tag, *, name=None):
+    def fork(self, tag=None, *, name=None, count=None):
         """A new, started sandbox whose /workspace begins as snapshot `tag` of this one, with this one's image, limits, network,
-        egress, env, mounts and owner: run N attempts from the same starting point, keep the best. This sandbox is not touched
-        (it need not even be running), and the fork is its own named sandbox: stop() keeps its files, delete() erases them, and
-        delete() of the parent does not. `name` (default: this name plus a random suffix) must be new: ValueError if a sandbox of
-        that name exists, or the snapshot doesn't. Costs a copy of the snapshot's disk. The copy is the same one restore() makes."""
+        egress, env, mounts, metadata and owner: run N attempts from the same starting point, keep the best. This sandbox is not
+        touched (it need not even be running), and the fork is its own named sandbox: stop() keeps its files, delete() erases
+        them, and delete() of the parent does not. `name` (default: this name plus a random suffix) must be new: ValueError if a
+        sandbox of that name exists, or the snapshot doesn't. Costs a copy of the snapshot's disk. The copy is the same one
+        restore() makes.
+        `tag=None` forks the sandbox as it is now: it takes a snapshot of its own (the container is paused for the copy, see
+        snapshot()), forks from it, and removes it again.
+        `count=N` (1 to 20) makes N forks at once, up to four copies side by side, and returns a list. All or nothing: if one
+        fails the others are deleted and the error is raised. `name` names one fork, so not with `count`."""
+        if count is not None:
+            if type(count) is not int or not 0 < count <= _MAX_FORKS:
+                raise ValueError(f"count must be a whole number from 1 to {_MAX_FORKS}, got {count!r}")
+            if name is not None:
+                raise ValueError("name= names one fork: don't combine it with count=")
+        if tag is not None:
+            return self._fork(tag, name, count)
+        tag = f"fork-{uuid.uuid4().hex[:8]}"
+        self.snapshot(tag)
+        try:
+            return self._fork(tag, name, count)
+        finally:  # nobody else knows this snapshot: it goes as soon as the copies exist
+            self._docker("volume", "rm", "-f", self._snap_volume(tag), check=False)
+
+    def _fork(self, tag, name, count):
         snap = self._snap_volume(tag)
         if self._docker("volume", "inspect", snap, check=False).returncode:
             raise ValueError(f"no snapshot {tag!r} of {self.name}")
         self._claim_volume()
+        if count is None:
+            return self._fork_one(snap, name)
+        with ThreadPoolExecutor(min(count, _FORK_WORKERS)) as pool:
+            tries = [pool.submit(self._fork_one, snap, None) for _ in range(count)]
+        kids, err = [], None
+        for t in tries:
+            try:
+                kids.append(t.result())
+            except BaseException as e:  # a copy that fails has removed its own volume already
+                err = err or e
+        if err:
+            for k in kids:
+                k.delete()
+            raise err
+        return kids
+
+    def _fork_one(self, snap, name):
         name = name or f"{self.name.removeprefix('agvisor-')[:44]}-f{uuid.uuid4().hex[:6]}"
         if not re.fullmatch(_ID, name):
             raise ValueError(f"invalid name {name!r}: letters, digits, '_', '.', '-' only (max 63)")
         child = copy.copy(self)
-        child.name, child._running, child._paused, child._ca = f"agvisor-{name}", False, False, None
+        child.name, child._running, child._paused, child._stopped, child._ca = f"agvisor-{name}", False, False, False, None
         if child._docker("volume", "inspect", child.name, check=False).returncode == 0:  # _copy erases what is in the target
             raise ValueError(f"a sandbox named {name!r} exists: fork() makes new ones")
         try:
@@ -1082,24 +1195,37 @@ def prune_egress(host: str | None = None):
     Sandbox(host=host)._gc_egress()
 
 
-def list_sandboxes(host: str | None = None, owner: str | None = None) -> list[Sandbox]:
+def list_sandboxes(host: str | None = None, owner: str | None = None, *, metadata: dict[str, str] | None = None,
+                   state: str | tuple[str, ...] | None = None) -> list[Sandbox]:
     """Every agvisor sandbox on that docker host, running or not, as handles: exec(), stop() and delete() work.
-    Each has `.created` (when its container was made) and `.owner`. `owner=` lists only that owner's.
+    Each has `.created` (when its container was made), `.owner` and `.metadata`. `owner=` lists only that owner's;
+    `metadata={"k": "v"}` only those whose metadata has all of these pairs; `state=` ("running", "paused", "stopped", or
+    several in a tuple) only those in that state.
     Anonymous ones (leaked by a crashed process) are included, so this is also how you find and kill them.
     Don't start() a stopped handle: that makes a fresh default-image container."""
+    states = {state} if isinstance(state, str) else set(state or ())
+    if states - {"running", "paused", "stopped"}:
+        raise ValueError(f"state must be 'running', 'paused' or 'stopped', got {state!r}")
+    if metadata is not None:
+        metadata = _check_metadata(metadata)
     fmt = "\t".join(["{{.Names}}", "{{.State}}", '{{.Label "agvisor.name"}}', '{{.Label "agvisor.owner"}}', "{{.CreatedAt}}",
-                     '{{.Label "agvisor.egress"}}'])
+                     '{{.Label "agvisor.egress"}}', f'{{{{.Label "{_META}"}}}}'])
     out = Sandbox(host=host)._docker("ps", "-a", "--filter", "label=agvisor",
                                      *(["--filter", f"label=agvisor.owner={owner}"] if owner else []),
                                      "--format", fmt).stdout
     boxes = []
     for line in out.splitlines():
-        cname, state, label, own, created, egress = line.split("\t")  # tabs: CreatedAt has spaces, a label can be empty
+        cname, st, label, own, created, egress, meta = line.split("\t")  # tabs: CreatedAt has spaces, a label can be empty
+        have = json.loads(meta) if meta else {}  # JSON: one line, and its tabs are escaped
+        if (states and ("stopped" if st not in ("running", "paused") else st) not in states
+                or metadata and any(have.get(k) != v for k, v in metadata.items())):
+            continue
         sb = Sandbox(name=label or None, owner=own or None, host=host)
+        sb.metadata = have
         if not label:
             sb.name = cname  # anonymous: its random container name is all there is
-        sb._running, sb._has_egress = state in ("running", "paused"), bool(egress)  # a proxy and a network to remove too
-        sb._paused = state == "paused"
+        sb._running, sb._has_egress = st in ("running", "paused"), bool(egress)  # a proxy and a network to remove too
+        sb._paused = st == "paused"
         sb.created = _parse_created(created)
         boxes.append(sb)
     return boxes
@@ -1124,6 +1250,8 @@ def create_sandbox(
     renewable: bool = False,
     mounts: dict[str, str] | None = None,
     hardened: bool = False,
+    metadata: dict[str, str] | None = None,
+    auto_resume: bool = False,
 ) -> Sandbox:
     """Create and start a gVisor sandbox. Use `with create_sandbox(...) as sb:` or call sb.stop() yourself.
 
@@ -1187,6 +1315,14 @@ def create_sandbox(
     hardened  True -> every Linux capability is dropped and none can be gained (--cap-drop=ALL, no-new-privileges), on top of
               gVisor: root inside can't chown, or switch user (so no apt-get); python, pip, node, git
               and files work as before. Headless only. Fixed at creation.
+    metadata  Labels to find it again by: {"task": "42", "team": "red"} (up to 20 pairs, a key like a name, a value of 1-256
+              characters). list_sandboxes(metadata={"task": "42"}) returns the sandboxes that have those pairs, and each handle
+              has .metadata. They are docker labels, visible to anyone who can run docker on the host and on its command line:
+              no secrets. A fork keeps its parent's. Fixed at creation, like limits.
+    auto_resume  True -> exec() (so put(), get(), spawn(), python() ...) brings the sandbox back first if it is paused or, for a
+              named one, gone: a new container on the same volume (processes and anything outside /workspace are lost, as with
+              create_sandbox(name=same)). Not after stop() or delete(), and not for a command the container lost midway: that
+              raises SandboxGone, and the next call finds a fresh sandbox. Anonymous sandboxes are only unpaused.
     runtime  The docker runtime, default "runsc". Name a second one (e.g. "runsc-gui", same runsc plus the GUI
               flags) to keep the strict one for headless sandboxes. Must be a gVisor runtime: plain runc is
               refused for gui, which runs --privileged.
@@ -1203,4 +1339,5 @@ def create_sandbox(
               "ssh://user@host" -> docker on a remote VM/server, e.g. an EC2 or Azure VM.
     """
     return Sandbox(image, gui=gui, limits=limits, network=network, lifetime=lifetime, idle_ttl=idle_ttl,
-                   name=name, owner=owner, host=host, runtime=runtime, egress=egress, inject=inject, ports=ports, env=env, renewable=renewable, mounts=mounts, hardened=hardened).start()
+                   name=name, owner=owner, host=host, runtime=runtime, egress=egress, inject=inject, ports=ports, env=env, renewable=renewable, mounts=mounts, hardened=hardened,
+                   metadata=metadata, auto_resume=auto_resume).start()
