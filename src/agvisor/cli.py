@@ -17,7 +17,9 @@ def main(argv=None):
     common.add_argument("--owner", help="only this owner's sandboxes")
     p = argparse.ArgumentParser(prog="agvisor", description=__doc__)
     sub = p.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("ls", parents=[common], help="list sandboxes: name, state, owner, created")
+    ls = sub.add_parser("ls", parents=[common], help="list sandboxes: name, state, owner, created")
+    ls.add_argument("--meta", action="append", default=[], metavar="KEY=VALUE", help="only sandboxes whose metadata has this pair, repeatable")
+    ls.add_argument("--state", choices=["running", "paused", "stopped"], help="only sandboxes in this state")
     rm = sub.add_parser("rm", parents=[common], help="remove sandboxes by name and/or age; a named one keeps its files")
     rm.add_argument("names", nargs="*", help="as printed by `ls`")
     rm.add_argument("--older-than", type=int, metavar="SECONDS", help="only those created longer ago than this")
@@ -79,7 +81,17 @@ def main(argv=None):
     if a.cmd == "prune":
         prune_egress(a.host)
         return 0
-    boxes = list_sandboxes(a.host, owner=a.owner)
+    meta = {}
+    if a.cmd == "ls":
+        for spec in a.meta:
+            k, eq, v = spec.partition("=")
+            if not (eq and k and v):
+                p.error(f"--meta {spec!r}: expected KEY=VALUE")
+            meta[k] = v
+    try:
+        boxes = list_sandboxes(a.host, owner=a.owner, **({"metadata": meta or None, "state": a.state} if a.cmd == "ls" else {}))
+    except ValueError as e:
+        p.error(str(e))
     if a.cmd == "ls":
         for sb in boxes:
             print(sb.name, "paused" if sb._paused else "running" if sb._running else "stopped", sb.owner or "-", sb.created.isoformat(), sep="\t")

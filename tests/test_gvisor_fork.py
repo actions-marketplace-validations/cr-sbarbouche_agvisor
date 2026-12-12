@@ -72,6 +72,30 @@ try:
     explicit = sb.fork("base", name=f"{name}-explicit")
     kids.append(explicit)
     assert explicit.name == f"agvisor-{name}-explicit" and explicit.exec("cat repo/f").stdout.strip() == "base"
+
+    # 7. several at once, and "as it is now" without a tag; the throwaway snapshot is gone afterwards
+    sb.start()
+    sb.exec("echo v2 > repo/f")  # after the snapshot: a fork of the present must see it
+    many = sb.fork(count=3)
+    kids.extend(many)
+    assert len({k.name for k in many}) == 3 and all(k._running for k in many)
+    for k in many:
+        assert k.exec("cat repo/f repo/late").stdout.split() == ["v2", "late"]
+        assert k.exec("echo $MODE").stdout.strip() == "ci"
+    for i, k in enumerate(many):
+        k.exec(f"echo n{i} > repo/own")
+    assert [k.exec("cat repo/own").stdout.strip() for k in many] == ["n0", "n1", "n2"]
+    assert sb.exec("cat repo/f").stdout.strip() == "v2" and sb.exec("ls repo/own").returncode != 0  # the parent was only paused for the copy
+    assert sb.list_snapshots() == ["base"]
+    now = sb.fork()
+    kids.append(now)
+    assert now.exec("cat repo/f").stdout.strip() == "v2"
+    for bad in ({"count": 0}, {"count": 21}, {"count": 2, "name": "x"}):
+        try:
+            sb.fork(**bad)
+        except ValueError:
+            continue
+        raise AssertionError(f"fork(**{bad}) was accepted")
 finally:
     for s in kids:
         s.delete()

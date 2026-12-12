@@ -72,12 +72,12 @@ class AsyncSandbox(_Wrapper):
 
     start = _call(Sandbox, "start", lambda self, _: self)
     restore = _call(Sandbox, "restore", lambda self, _: self)
-    fork = _call(Sandbox, "fork", lambda self, sb: AsyncSandbox.of(sb))
+    fork = _call(Sandbox, "fork", lambda self, r: [AsyncSandbox.of(s) for s in r] if isinstance(r, list) else AsyncSandbox.of(r))
     spawn = _call(Sandbox, "spawn", lambda self, job: AsyncJob(job))
-    exec, python, put, put_dir, get, get_dir, port, stats, stop, delete, snapshot, list_snapshots, delete_snapshot, pause, resume, renew, allow, deny, egress_rules, egress_denied, egress_seen = (
+    exec, python, put, put_dir, get, get_dir, port, stats, stop, delete, snapshot, list_snapshots, delete_snapshot, pause, resume, renew, allow, deny, egress_rules, egress_denied, egress_seen, wait_for, wait_for_port = (
         _call(Sandbox, n) for n in ("exec", "python", "put", "put_dir", "get", "get_dir", "port", "stats", "stop", "delete",
                                     "snapshot", "list_snapshots", "delete_snapshot", "pause", "resume", "renew",
-                                    "allow", "deny", "egress_rules", "egress_denied", "egress_seen"))
+                                    "allow", "deny", "egress_rules", "egress_denied", "egress_seen", "wait_for", "wait_for_port"))
 
 
 async def create_sandbox(image=None, **kw) -> AsyncSandbox:
@@ -85,9 +85,9 @@ async def create_sandbox(image=None, **kw) -> AsyncSandbox:
     return await AsyncSandbox(image, **kw).start()
 
 
-async def list_sandboxes(host=None, owner=None) -> list[AsyncSandbox]:
-    """list_sandboxes(), awaited: the handles come back as AsyncSandbox."""
-    return [AsyncSandbox.of(sb) for sb in await asyncio.to_thread(_list_sandboxes, host, owner)]
+async def list_sandboxes(host=None, owner=None, **filters) -> list[AsyncSandbox]:
+    """list_sandboxes(), awaited (`metadata=` and `state=` too): the handles come back as AsyncSandbox."""
+    return [AsyncSandbox.of(sb) for sb in await asyncio.to_thread(lambda: _list_sandboxes(host, owner, **filters))]
 
 
 async def prune_egress(host=None):

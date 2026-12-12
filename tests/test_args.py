@@ -323,8 +323,8 @@ def test_list_sandboxes():
     assert not any(x.startswith("--label=agvisor.name") for x in Sandbox().run_args())
 
     # name, state, name label, owner label, CreatedAt, egress label: tab-separated, labels may be empty
-    calls, run = fake_docker(ps_out="agvisor-proj\trunning\tproj\tu42\t2026-11-06 09:28:33 +0000 UTC\t\n"
-                                    "agvisor-ab12cd34\texited\t\t\t2026-11-05 23:01:02 +0100 CET\t1\n")
+    calls, run = fake_docker(ps_out="agvisor-proj\trunning\tproj\tu42\t2026-11-06 09:28:33 +0000 UTC\t\t\n"
+                                    "agvisor-ab12cd34\texited\t\t\t2026-11-05 23:01:02 +0100 CET\t1\t\n")
     with mock.patch("agvisor.sandbox.subprocess.run", run):
         named, anon = list_sandboxes()
         anon.stop()  # a leaked anonymous sandbox can be found and killed
@@ -1328,8 +1328,8 @@ def test_cli():
         return rc, out.getvalue()
 
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S +0000 UTC")
-    ps = ("agvisor-old\trunning\told\tu42\t2026-11-06 09:28:33 +0000 UTC\t\n"
-          f"agvisor-new\texited\tnew\t\t{now}\t\n")
+    ps = ("agvisor-old\trunning\told\tu42\t2026-11-06 09:28:33 +0000 UTC\t\t\n"
+          f"agvisor-new\texited\tnew\t\t{now}\t\t\n")
 
     def run(*argv, **kw):
         calls, fake = fake_docker(ps_out=ps, **kw)
@@ -2304,7 +2304,7 @@ def test_pause_resume():
 
     # list_sandboxes: a paused container is running, and paused; `ls` says so
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S +0000 UTC")
-    ps = f"agvisor-a\tpaused\ta\t\t{now}\t\nagvisor-b\trunning\tb\t\t{now}\t\nagvisor-c\texited\tc\t\t{now}\t\n"
+    ps = f"agvisor-a\tpaused\ta\t\t{now}\t\t\nagvisor-b\trunning\tb\t\t{now}\t\t\nagvisor-c\texited\tc\t\t{now}\t\t\n"
     calls2, fake = fake_docker(ps_out=ps)
     with mock.patch("agvisor.sandbox.subprocess.run", fake):
         boxes = list_sandboxes()
@@ -2969,7 +2969,7 @@ def test_egress_live_control():
         raise AssertionError("no allowlist: a ValueError")
     # a handle from list_sandboxes() knows it has a proxy
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S +0000 UTC")
-    calls2, fake = fake_docker(ps_out=f"agvisor-ab12\trunning\t\t\t{now}\t1\n")
+    calls2, fake = fake_docker(ps_out=f"agvisor-ab12\trunning\t\t\t{now}\t1\t\n")
     with mock.patch("agvisor.sandbox.subprocess.run", fake):
         handle = list_sandboxes()[0]
     assert handle._has_egress and handle._proxy == "agvisor_proxy_ab12"
@@ -3332,6 +3332,252 @@ def test_learn_hardened_cli_and_mcp():
     assert aio.AsyncSandbox.fork.__name__ == "fork" and aio.AsyncSandbox("python:3.12-slim", hardened=True)._obj.hardened
 
 
+def test_fork_count_and_now():
+    existing = {"agvisor-proj"}
+    calls, lock = [], threading.Lock()
+    state = {"copies": 0, "fail_copy": None}
+
+    def run(cmd, **kw):
+        with lock:
+            calls.append(cmd)
+            if cmd[1:3] == ["volume", "create"]:
+                existing.add(cmd[-1])
+            if cmd[1:3] == ["volume", "rm"]:
+                existing.difference_update(cmd[3:])
+            if cmd[1:3] == ["run", "--rm"]:
+                state["copies"] += 1
+                if state["copies"] == state["fail_copy"]:
+                    return subprocess.CompletedProcess(cmd, 1, "", "disk full")
+        if cmd[1:3] == ["volume", "inspect"] and cmd[-1] not in existing:
+            return subprocess.CompletedProcess(cmd, 1, "", "no such volume")
+        out = "u42\n" if cmd[1:3] == ["volume", "inspect"] else "false\n" if cmd[1] == "inspect" else ""
+        return subprocess.CompletedProcess(cmd, 0, out, "")
+
+    parent = Sandbox(name="proj", owner="u42", metadata={"task": "7"})
+    existing.add("agvisor_snap_proj.base")
+    with mock.patch("agvisor.sandbox.subprocess.run", run):
+        kids = parent.fork("base", count=3)  # several at once: a list, each its own sandbox
+        assert isinstance(kids, list) and len({k.name for k in kids}) == 3 and all(k._running and k.owner == "u42" for k in kids)
+        assert sum(c[1:3] == ["run", "-d"] for c in calls) == 3 and sum(c[1:3] == ["run", "--rm"] for c in calls) == 3
+        assert all(any(c[1:3] == ["run", "-d"] and f"--name={k.name}" in c and '--label=agvisor.meta={"task":"7"}' in c for c in calls)
+                   for k in kids)  # a fork keeps its parent's metadata
+        for bad in (0, 21, "2", True, 1.5):
+            try:
+                parent.fork("base", count=bad)
+            except ValueError as e:
+                assert "count" in str(e)
+                continue
+            raise AssertionError(f"count={bad!r} was accepted")
+        try:
+            parent.fork("base", count=2, name="x")
+        except ValueError as e:
+            assert "count" in str(e)
+        else:
+            raise AssertionError("one name for two forks")
+
+        # tag=None: fork what is there now, through a snapshot nobody sees afterwards
+        calls.clear()
+        one = parent.fork()
+        steps = [c[1:3] for c in calls]
+        assert ["pause", "agvisor-proj"] in steps and steps.index(["pause", "agvisor-proj"]) < steps.index(["run", "-d"])
+        snap = next(c[-1] for c in calls if c[1:3] == ["volume", "create"] and c[-1].startswith("agvisor_snap_proj.fork-"))
+        assert calls[-1][1:] == ["volume", "rm", "-f", snap] and snap not in existing and one._running
+        calls.clear()
+        two = parent.fork(count=2)
+        assert len(two) == 2 and calls[-1][1:3] == ["volume", "rm"] and sum(c[1:3] == ["run", "-d"] for c in calls) == 2
+        try:
+            Sandbox().fork()
+        except ValueError as e:
+            assert "named sandbox" in str(e)
+        else:
+            raise AssertionError("an anonymous sandbox has nothing to fork")
+
+        # one copy fails: the others are removed, nothing is left, the error comes out (the snapshot of tag=None too)
+        calls.clear()
+        state.update(copies=0, fail_copy=2)
+        before = set(existing)
+        try:
+            parent.fork(count=3)
+        except RuntimeError as e:
+            assert "disk full" in str(e)
+        else:
+            raise AssertionError("a failed copy was swallowed")
+        assert existing == before, existing ^ before
+        assert sum(c[1:3] == ["run", "-d"] for c in calls) == 2  # the two that worked were started, then deleted
+        assert sum(c[1:3] == ["rm", "-f"] and c[3].startswith("agvisor-proj-f") for c in calls) >= 2
+
+
+def test_metadata():
+    assert not any(x.startswith("--label=agvisor.meta") for x in Sandbox().run_args())
+    a = Sandbox(metadata={"team": "red", "task": "4 2"}).run_args()
+    assert '--label=agvisor.meta={"task":"4 2","team":"red"}' in a  # one label, sorted, no spaces after separators
+    label = next(x for x in Sandbox(metadata={"k": "é\n"}).run_args() if "agvisor.meta" in x)
+    assert "\n" not in label and json.loads(label.split("=", 2)[2]) == {"k": "é\n"}  # one line whatever the value holds
+    for bad in ({}, [], {"a b": "x"}, {"": "x"}, {"k": ""}, {"k": 1}, {"k": "x" * 257}, {"k": "a\0b"}, {str(i): "v" for i in range(21)}, "k=v"):
+        try:
+            Sandbox(metadata=bad)
+        except ValueError as e:
+            assert "metadata" in str(e)
+            continue
+        raise AssertionError(f"accepted {bad!r}")
+
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S +0000 UTC")
+    ps = (f'agvisor-a\trunning\ta\t\t{now}\t\t{{"task":"1","team":"red"}}\n'
+          f'agvisor-b\tpaused\tb\t\t{now}\t\t{{"task":"2","team":"red"}}\n'
+          f"agvisor-c\texited\tc\t\t{now}\t\t\n"
+          f'agvisor-d\texited\td\t\t{now}\t\t{{"task":"2","note":"a\\tb"}}\n')
+    calls, fake = fake_docker(ps_out=ps)
+    names = lambda boxes: [b.name for b in boxes]
+    with mock.patch("agvisor.sandbox.subprocess.run", fake):
+        everyone = list_sandboxes()
+        assert names(everyone) == ["agvisor-a", "agvisor-b", "agvisor-c", "agvisor-d"]
+        assert [b.metadata for b in everyone] == [{"task": "1", "team": "red"}, {"task": "2", "team": "red"}, {}, {"task": "2", "note": "a\tb"}]
+        assert names(list_sandboxes(metadata={"team": "red"})) == ["agvisor-a", "agvisor-b"]
+        assert names(list_sandboxes(metadata={"team": "red", "task": "2"})) == ["agvisor-b"]  # every pair must match
+        assert names(list_sandboxes(metadata={"task": "9"})) == []
+        assert names(list_sandboxes(state="running")) == ["agvisor-a"]
+        assert names(list_sandboxes(state=("running", "paused"))) == ["agvisor-a", "agvisor-b"]
+        assert names(list_sandboxes(state="stopped", metadata={"task": "2"})) == ["agvisor-d"]
+        for bad in ({"state": "up"}, {"metadata": {"bad key": "x"}}):
+            try:
+                list_sandboxes(**bad)
+            except ValueError:
+                continue
+            raise AssertionError(f"accepted {bad}")
+
+    from agvisor import cli
+
+    def main(*argv):
+        with mock.patch("agvisor.sandbox.subprocess.run", fake), contextlib.redirect_stdout(io.StringIO()) as out, \
+                contextlib.redirect_stderr(io.StringIO()):
+            try:
+                rc = cli.main(list(argv))
+            except SystemExit as e:
+                rc = e.code
+        return rc, out.getvalue()
+
+    rc, out = main("ls", "--meta", "team=red", "--state", "paused")
+    assert rc == 0 and [l.split("\t")[0] for l in out.splitlines()] == ["agvisor-b"]
+    assert main("ls", "--meta", "task=2", "--meta", "team=red")[1].count("\n") == 1
+    assert main("ls", "--meta", "nope")[0] == 2 and main("ls", "--state", "gone")[0] == 2 and main("ls", "--meta", "bad key=x")[0] == 2
+
+
+def test_auto_resume():
+    log, state = [], {"exec": "gone", "lost": False}
+
+    def run(cmd, **kw):
+        log.append(cmd[1:3])
+        if cmd[1] == "exec" and cmd[3] != "-u" and "timeout" in cmd:
+            if state["exec"] == "gone":
+                msg = "WaitPID failed" if state["lost"] else "Error response from daemon: Container agvisor-p is not running"
+                return subprocess.CompletedProcess(cmd, 1, "", msg)
+            if state["exec"] == "paused":
+                return subprocess.CompletedProcess(cmd, 1, "", "Error response from daemon: Container x is paused, unpause the container before exec")
+            return subprocess.CompletedProcess(cmd, 0, "hello\n", "")
+        if cmd[1] == "run" and cmd[2] == "-d":
+            state["exec"] = "up"
+        if cmd[1] == "unpause":
+            state["exec"] = "up"
+        out = "false\n" if cmd[1] == "inspect" else "\n" if cmd[1:3] == ["volume", "inspect"] else ""
+        return subprocess.CompletedProcess(cmd, 0, out, "")
+
+    with mock.patch("agvisor.sandbox.subprocess.run", run):
+        sb = create_sandbox(name="p", auto_resume=True)  # the container is gone: a new one on the same volume, then the command runs
+        log.clear()
+        state["exec"] = "gone"
+        assert sb.exec("echo hello").stdout == "hello\n" and sb._running
+        assert ["run", "-d"] in log and log[-1] == ["exec", "-i"] and log.count(["exec", "-i"]) == 2  # tried, restarted, tried again
+
+        state["exec"] = "paused"  # frozen: unpaused, no new container
+        log.clear()
+        assert sb.exec("echo hello").stdout == "hello\n"
+        assert ["unpause", "agvisor-p"] in log and ["run", "-d"] not in log
+
+        state.update(exec="gone", lost=True)  # lost midway: never run again, but the next call finds a fresh sandbox
+        log.clear()
+        try:
+            sb.exec("make")
+        except SandboxGone as e:
+            assert e.lost_command
+        else:
+            raise AssertionError("a command lost midway was run again")
+        assert ["run", "-d"] not in log and log.count(["exec", "-i"]) == 1
+        state["lost"] = False
+        assert sb.exec("echo hello").stdout == "hello\n" and ["run", "-d"] in log
+
+        sb.stop()  # stop() is the owner's word: not brought back
+        state["exec"] = "gone"
+        log.clear()
+        try:
+            sb.exec("echo hi")
+        except SandboxGone:
+            pass
+        else:
+            raise AssertionError("a stopped sandbox came back")
+        assert ["run", "-d"] not in log
+        sb.start()  # start() again: it is wanted
+        state["exec"] = "gone"
+        assert sb.exec("echo hello").stdout == "hello\n"
+
+        plain = create_sandbox(name="q")  # off by default
+        state["exec"] = "gone"
+        try:
+            plain.exec("echo hi")
+        except SandboxGone as e:
+            assert not e.lost_command
+        else:
+            raise AssertionError("auto_resume is opt-in")
+        anon = create_sandbox(auto_resume=True)  # nothing to come back to, but a freeze is undone
+        state["exec"] = "gone"
+        try:
+            anon.exec("echo hi")
+        except SandboxGone:
+            pass
+        else:
+            raise AssertionError("an anonymous sandbox has no volume to restart on")
+        state["exec"] = "paused"
+        assert anon.exec("echo hello").stdout == "hello\n"
+
+
+def test_wait_for():
+    cmds, rc = [], [0]
+
+    def run(cmd, **kw):
+        cmds.append(cmd)
+        return subprocess.CompletedProcess(cmd, rc[0], "", "oops")
+
+    sb = Sandbox(name="w", idle_ttl=100)
+    with mock.patch("agvisor.sandbox.subprocess.run", run):
+        sb.wait_for("[ -e /tmp/x ]", timeout=20, interval=0.5)
+        script = cmds[-1][-1]
+        assert "sh -c '[ -e /tmp/x ]'" in script and "sleep 0.5" in script and "+ 20 ))" in script  # one exec, the loop runs inside
+        assert cmds[-1][cmds[-1].index("timeout") + 3] == "25"  # the loop's own deadline comes first
+        sb.wait_for_port(8000, timeout=5)
+        assert ":1F40 [0-9A-F:]+ 0A" in cmds[-1][-1] and "/proc/net/tcp6" in cmds[-1][-1]
+        rc[0] = 124
+        for call in (lambda: sb.wait_for("false", timeout=1), lambda: sb.wait_for_port(1, timeout=1)):
+            try:
+                call()
+            except TimeoutError as e:
+                assert "still failing" in str(e)
+            else:
+                raise AssertionError("a timeout is TimeoutError")
+        rc[0] = 3
+        try:
+            sb.wait_for("x")
+        except RuntimeError as e:
+            assert "exit 3" in str(e)
+        else:
+            raise AssertionError("an exec failure is not a timeout")
+        for bad in (lambda: sb.wait_for("x", timeout=0), lambda: sb.wait_for("x", interval=-1), lambda: sb.wait_for_port(0),
+                    lambda: sb.wait_for_port("80"), lambda: sb.wait_for("x", timeout=95)):  # the last: over idle_ttl
+            try:
+                bad()
+            except ValueError:
+                continue
+            raise AssertionError("accepted a bad argument")
+
+
 def test_skill_frontmatter_is_strict_yaml():
     # Claude Code and OpenCode forgive a bare `: ` inside a value; VS Code's strict YAML parser rejects the skill
     path = Path(__file__).parent.parent / ".claude/skills/agvisor/SKILL.md"
@@ -3406,5 +3652,9 @@ if __name__ == "__main__":
     test_hardened()
     test_fork()
     test_learn_hardened_cli_and_mcp()
+    test_fork_count_and_now()
+    test_metadata()
+    test_auto_resume()
+    test_wait_for()
     test_skill_frontmatter_is_strict_yaml()
     print("ok")
