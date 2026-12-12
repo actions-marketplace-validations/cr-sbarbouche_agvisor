@@ -263,7 +263,7 @@ function Home({ section }: { section?: string }) {
           <div>
             <div className="reveal"><span className="pill"><i /> Python · Docker · gVisor</span></div>
             <div className="reveal d1" style={{ marginTop: 12 }}>
-              <Link className="pill" href="/docs/whats-new" data-testid="link-whats-new"><b>New</b> 0.2.0: change a sandbox’s network rules while it runs <ArrowRight size={13} aria-hidden="true" /></Link>
+              <Link className="pill" href="/docs/whats-new" data-testid="link-whats-new"><b>New</b> 0.3.0: a real terminal inside the sandbox, and forks from the present <ArrowRight size={13} aria-hidden="true" /></Link>
             </div>
             <h1 id="hero-title" className="reveal d1">Run agent code in<br /><em>bounded sandboxes.</em></h1>
             <p className="reveal d2">
