@@ -152,11 +152,25 @@ with create_sandbox("python:3.12", name="repo") as sb:
             t.delete()
 ```
 
-`fork(tag, name=None)` makes a new, started, named sandbox whose `/workspace` is a copy of snapshot `tag`, with the parent's image, limits, network, egress, env, mounts, `hardened` and owner. The parent isn't touched: it need not be running, isn't paused, and keeps its snapshot. Each fork is a sandbox of its own: `stop()` keeps its files, `delete()` erases them, it can take snapshots, and `list_sandboxes()` shows it. Deleting the parent does not delete its forks.
+`fork(tag, name=None, count=None)` makes a new, started, named sandbox whose `/workspace` is a copy of snapshot `tag`, with the parent's image, limits, network, egress, env, mounts, `hardened` and owner. The parent isn't touched: it need not be running, isn't paused, and keeps its snapshot. Each fork is a sandbox of its own: `stop()` keeps its files, `delete()` erases them, it can take snapshots, and `list_sandboxes()` shows it. Deleting the parent does not delete its forks.
 
+- `fork()` with no tag forks the sandbox as it is now: it takes a snapshot of its own (paused for the copy, like `snapshot()`), forks from it, and removes it again. `fork(count=3)` makes three at once, up to four copies side by side, and returns a list (1 to 20; all or nothing: if one copy fails the others are deleted and the error is raised). `name` names one fork, so not with `count`.
 - `name` defaults to the parent's name plus `-f` and six hex digits; `ValueError` for a name that is taken (it never overwrites a sandbox), a bad name or a snapshot that doesn't exist.
 - Each fork costs a copy of the snapshot's disk, made in a throwaway gVisor container like `restore()`'s (it needs `sh`, `rm`, `cp` in the image). Only `/workspace` is forked: not processes, memory, or what lives outside it (see *Not kept* above).
 - A fork has the parent's creation-time settings: `egress` is the list the parent was made with, not the rules after an `allow()`. `tests/test_gvisor_fork.py` runs it against real gVisor.
+
+### Finding sandboxes, and bringing them back
+
+```python
+sb = create_sandbox("python:3.12", name="job-42", metadata={"task": "42", "team": "red"}, auto_resume=True)
+list_sandboxes(metadata={"team": "red"})                 # handles of the sandboxes that have all these pairs; sb.metadata is the dict
+list_sandboxes(state=("running", "paused"))              # "running", "paused" or "stopped"; combine with owner= and metadata=
+```
+
+`metadata` is up to 20 pairs (a key like a name, a value of 1-256 characters), stored as one docker label. Anyone who can run docker on the host reads it, and so does `ps` there: keep secrets out. It is fixed at creation, and forks keep their parent's. `agvisor ls --meta task=42 --state running` filters from a shell.
+
+`auto_resume=True` makes `exec()` (so `put()`, `get()`, `spawn()`, `python()`, `wait_for()`) bring the sandbox back first when it is paused (unpaused) or, for a named one, gone (a new container on the same volume: the same state as `create_sandbox(name=...)` again, so processes and anything outside `/workspace` are lost). It never undoes `stop()` or `delete()`, and a command the container lost midway is not run a second time: that raises `SandboxGone` (`e.lost_command` is `True`) and the next call finds a fresh sandbox. Without it `exec()` raises `SandboxGone` or `SandboxPaused`, which an agent loop can tell from a failed command. `lifetime` and `idle_ttl` start again with the new container.
+
 
 ### Limiting outbound traffic
 
@@ -276,15 +290,28 @@ Job(sb, job_id).wait()                                         # pick a job up a
 
 `exec(timeout=)` has to stay under `idle_ttl`, so anything longer goes here. A job writes to `/var/tmp/.agvisor-jobs/<id>/` (the root filesystem, so `Limits.disk` caps its log). Exit codes: 124 = hit its `timeout`, 143 = killed (TERM), 137 = KILL. `wait()` makes one `exec()` per ~25 s. A running job does **not** keep an `idle_ttl` sandbox alive (background processes never did), but `poll()`, `read()` and `wait()` are execs, so a client that checks on it does; set `lifetime` for a hard budget. `Limits.disk` is the only cap on how much a job logs. `tests/test_gvisor_jobs.py` runs this against real gVisor.
 
+### Interactive terminals
+
+```python
+with sb.pty(size=(24, 80)) as t:              # a shell with a TTY; sb.pty("psql -U app db") runs a command instead
+    t.write("python3\n"); t.write("print(6 * 7)\n")      # what you would type; "\x03" is Ctrl-C, "\x04" Ctrl-D
+    print(t.read(timeout=2).decode())                   # what it printed since the last read: raw bytes, escape codes included
+    t.resize(50, 132)                                   # the program sees the new window size
+    t.write("exit\n"); t.wait(timeout=10)               # the exit code; wait(on_output=...) streams what it prints meanwhile
+```
+
+For what `exec()` can't do: a REPL, `psql`, `gdb`, `top`, a program that prompts or that acts differently without a terminal. `env` and `cwd` are `exec()`'s, `TERM` defaults to `xterm-256color` (docker itself would say `xterm`). `t.kill()` hangs up (HUP, what closing a terminal does; `force=True` = KILL) and the program inside goes with it. It needs the docker CLI on a Unix machine (your side is a pseudo-terminal) and it does not outlive your process: there is no reattaching. It has no time limit of its own: `lifetime` ends it, and `idle_ttl` counts opening it, not typing. From a shell, `agvisor shell NAME` opens one. `tests/test_gvisor_pty.py` runs this against real gVisor.
+
 ### Reaching a server inside
 
 ```python
 with create_sandbox("python:3.12-slim", ports=[8000], lifetime=3600) as sb:
     sb.spawn("python3 -m http.server 8000")                  # a dev server, or anything that listens
+    sb.wait_for_port(8000, timeout=30)                       # until it accepts connections (TimeoutError otherwise)
     print(f"http://127.0.0.1:{sb.port(8000)}")               # the same server, from this machine
 ```
 
-`ports=` publishes each container port on a random free port of `127.0.0.1` on the docker host, never on its other addresses; `sb.port(8000)` says which. It is fixed when the sandbox is made, and a resumed sandbox keeps the ports of its first start. It needs a network the host can reach into: headless, `network="bridge"` or `"isolated"` (a sandbox on `"none"`, or behind `egress=` / `inject=`, has no way in). With `host="ssh://..."` the port is on that machine's loopback: `ssh -L 8000:127.0.0.1:<port> user@vm`. `idle_ttl` counts `exec()` calls, not connections, so give a sandbox you are browsing a `lifetime`. `tests/test_gvisor_ports.py` runs this against real gVisor.
+`wait_for(cmd, timeout=60, interval=1)` runs a command inside until it exits 0 (`wait_for("[ -e /workspace/ready ]")`, `wait_for("curl -fs localhost:3000/health")`) in one `exec()`; `wait_for_port` reads `/proc/net/tcp`, so the image needs no `curl` or `nc`. `ports=` publishes each container port on a random free port of `127.0.0.1` on the docker host, never on its other addresses; `sb.port(8000)` says which. It is fixed when the sandbox is made, and a resumed sandbox keeps the ports of its first start. It needs a network the host can reach into: headless, `network="bridge"` or `"isolated"` (a sandbox on `"none"`, or behind `egress=` / `inject=`, has no way in). With `host="ssh://..."` the port is on that machine's loopback: `ssh -L 8000:127.0.0.1:<port> user@vm`. `idle_ttl` counts `exec()` calls, not connections, so give a sandbox you are browsing a `lifetime`. `tests/test_gvisor_ports.py` runs this against real gVisor.
 
 ### Python sessions
 
@@ -382,7 +409,7 @@ for sb in list_sandboxes(host="ssh://user@my-vm"):                 # every agvis
 - `list_sandboxes()` also finds anonymous sandboxes left behind by a crashed process. Don't `start()` a stopped handle: it would make a fresh default-image container.
 - `sb.created` is a timezone-aware `datetime` (second precision) of when the container was made, so a retention job can stop what is older than it should be: `[sb.stop() for sb in list_sandboxes() if now - sb.created > max_age]`. Sandboxes from `create_sandbox()` have `created = None`.
 - `owner=` tags a sandbox, e.g. with a tenant id: `create_sandbox(name="u42-scan7", owner="u42")`, and `list_sandboxes(owner="u42")` lists only theirs. See the `name=` note under Security for what it does and doesn't protect.
-- `agvisor ls`, `agvisor rm`, `agvisor exec` do the same from a shell (add `--host ssh://user@vm` for a remote one, `--owner` to filter): `ls` prints name, state, owner and creation time; `rm NAME...` and/or `rm --older-than SECONDS` removes sandboxes (never everything at once: it needs one of the two), `--data` also erases the files and snapshots of named ones; `exec NAME cmd...` runs a command in a running sandbox and exits with its exit code; `put` and `get` copy files and directories (see Files in and out). A retention job is `agvisor rm --older-than 14400` in cron. `exec`, `put` and `get` don't count as activity for `idle_ttl`. `agvisor prune` removes what expired `egress=` sandboxes left behind. `agvisor pause`, `resume`, `renew`, `allow`, `deny` and `egress` are described above; `exec` takes `--env NAME[=VALUE]` and `--cwd`, and `run` takes `--env` and `--mount HOSTPATH:REMOTE` too.
+- `agvisor ls`, `agvisor rm`, `agvisor exec` do the same from a shell (add `--host ssh://user@vm` for a remote one, `--owner` to filter): `ls` prints name, state, owner and creation time; `rm NAME...` and/or `rm --older-than SECONDS` removes sandboxes (never everything at once: it needs one of the two), `--data` also erases the files and snapshots of named ones; `exec NAME cmd...` runs a command in a running sandbox and exits with its exit code; `shell NAME` opens an interactive terminal in it (bash, else sh); `put` and `get` copy files and directories (see Files in and out). A retention job is `agvisor rm --older-than 14400` in cron. `exec`, `put` and `get` don't count as activity for `idle_ttl`. `agvisor prune` removes what expired `egress=` sandboxes left behind. `agvisor pause`, `resume`, `renew`, `allow`, `deny` and `egress` are described above; `exec` takes `--env NAME[=VALUE]` and `--cwd`, and `run` takes `--env` and `--mount HOSTPATH:REMOTE` too.
 
 ## Examples
 
