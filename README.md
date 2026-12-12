@@ -276,6 +276,18 @@ Job(sb, job_id).wait()                                         # pick a job up a
 
 `exec(timeout=)` has to stay under `idle_ttl`, so anything longer goes here. A job writes to `/var/tmp/.agvisor-jobs/<id>/` (the root filesystem, so `Limits.disk` caps its log). Exit codes: 124 = hit its `timeout`, 143 = killed (TERM), 137 = KILL. `wait()` makes one `exec()` per ~25 s. A running job does **not** keep an `idle_ttl` sandbox alive (background processes never did), but `poll()`, `read()` and `wait()` are execs, so a client that checks on it does; set `lifetime` for a hard budget. `Limits.disk` is the only cap on how much a job logs. `tests/test_gvisor_jobs.py` runs this against real gVisor.
 
+### Interactive terminals
+
+```python
+with sb.pty(size=(24, 80)) as t:              # a shell with a TTY; sb.pty("psql -U app db") runs a command instead
+    t.write("python3\n"); t.write("print(6 * 7)\n")      # what you would type; "\x03" is Ctrl-C, "\x04" Ctrl-D
+    print(t.read(timeout=2).decode())                   # what it printed since the last read: raw bytes, escape codes included
+    t.resize(50, 132)                                   # the program sees the new window size
+    t.write("exit\n"); t.wait(timeout=10)               # the exit code; wait(on_output=...) streams what it prints meanwhile
+```
+
+For what `exec()` can't do: a REPL, `psql`, `gdb`, `top`, a program that prompts or that acts differently without a terminal. `env` and `cwd` are `exec()`'s, `TERM` defaults to `xterm-256color`. `t.kill()` hangs up (HUP, what closing a terminal does; `force=True` = KILL) and the program inside goes with it. It needs the docker CLI on a Unix machine (your side is a pseudo-terminal) and it does not outlive your process: there is no reattaching. It has no time limit of its own: `lifetime` ends it, and `idle_ttl` counts opening it, not typing. From a shell, `agvisor shell NAME` opens one. `tests/test_gvisor_pty.py` runs this against real gVisor.
+
 ### Reaching a server inside
 
 ```python
@@ -382,7 +394,7 @@ for sb in list_sandboxes(host="ssh://user@my-vm"):                 # every agvis
 - `list_sandboxes()` also finds anonymous sandboxes left behind by a crashed process. Don't `start()` a stopped handle: it would make a fresh default-image container.
 - `sb.created` is a timezone-aware `datetime` (second precision) of when the container was made, so a retention job can stop what is older than it should be: `[sb.stop() for sb in list_sandboxes() if now - sb.created > max_age]`. Sandboxes from `create_sandbox()` have `created = None`.
 - `owner=` tags a sandbox, e.g. with a tenant id: `create_sandbox(name="u42-scan7", owner="u42")`, and `list_sandboxes(owner="u42")` lists only theirs. See the `name=` note under Security for what it does and doesn't protect.
-- `agvisor ls`, `agvisor rm`, `agvisor exec` do the same from a shell (add `--host ssh://user@vm` for a remote one, `--owner` to filter): `ls` prints name, state, owner and creation time; `rm NAME...` and/or `rm --older-than SECONDS` removes sandboxes (never everything at once: it needs one of the two), `--data` also erases the files and snapshots of named ones; `exec NAME cmd...` runs a command in a running sandbox and exits with its exit code; `put` and `get` copy files and directories (see Files in and out). A retention job is `agvisor rm --older-than 14400` in cron. `exec`, `put` and `get` don't count as activity for `idle_ttl`. `agvisor prune` removes what expired `egress=` sandboxes left behind. `agvisor pause`, `resume`, `renew`, `allow`, `deny` and `egress` are described above; `exec` takes `--env NAME[=VALUE]` and `--cwd`, and `run` takes `--env` and `--mount HOSTPATH:REMOTE` too.
+- `agvisor ls`, `agvisor rm`, `agvisor exec` do the same from a shell (add `--host ssh://user@vm` for a remote one, `--owner` to filter): `ls` prints name, state, owner and creation time; `rm NAME...` and/or `rm --older-than SECONDS` removes sandboxes (never everything at once: it needs one of the two), `--data` also erases the files and snapshots of named ones; `exec NAME cmd...` runs a command in a running sandbox and exits with its exit code; `shell NAME` opens an interactive terminal in it (bash, else sh); `put` and `get` copy files and directories (see Files in and out). A retention job is `agvisor rm --older-than 14400` in cron. `exec`, `put` and `get` don't count as activity for `idle_ttl`. `agvisor prune` removes what expired `egress=` sandboxes left behind. `agvisor pause`, `resume`, `renew`, `allow`, `deny` and `egress` are described above; `exec` takes `--env NAME[=VALUE]` and `--cwd`, and `run` takes `--env` and `--mount HOSTPATH:REMOTE` too.
 
 ## Examples
 
