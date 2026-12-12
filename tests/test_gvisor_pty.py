@@ -29,7 +29,7 @@ with create_sandbox(lifetime=600, **kw) as sb:
     assert sb.exec("[ -t 0 ] || echo no-tty").stdout.strip() == "no-tty"  # exec() has no terminal: that is what pty() is for
 
     with sb.pty(size=(30, 100)) as t:  # the interactive shell: line editing, size, TERM, exit code
-        t.write("echo M$((6*7))M; echo S=$(stty size); echo T=$TERM; echo TTY=$([ -t 0 ] && [ -t 1 ] && echo yes)\n")  # not the echoed line itself
+        t.write("echo M$((6*7))M; echo S=$(stty size); echo T=$TERM; echo TTY=$([ -t 0 ] && [ -t 2 ] && echo yes)\n")  # not the echoed line itself; stdout is a pipe inside $( )
         out = until(t, b"TTY=yes")
         assert b"M42M" in out and b"S=30 100" in out and b"T=xterm-256color" in out, out
         t.resize(50, 132)

@@ -120,7 +120,7 @@ def main(argv=None):
             print(*(sb.egress_denied() if a.denied else sb.egress_seen() if a.seen else sb.egress_rules()), sep="\n")
             return 0
         elif a.cmd == "shell":  # ponytail: hands the terminal to docker; a Pty is for code that drives one
-            os.execvp("docker", ["docker", *(["-H", a.host] if a.host else []), "exec", "-it", sb.name, "sh", "-c", _SHELL])
+            os.execvp("docker", ["docker", *(["-H", a.host] if a.host else []), "exec", "-it", sb.name, "sh", "-c", _SHELL, "sh", os.environ.get("TERM") or "xterm-256color"])
         elif a.cmd == "pause":
             sb.pause()
         elif a.cmd == "resume":
@@ -136,7 +136,7 @@ def main(argv=None):
     return 0
 
 
-_SHELL = '[ -n "$TERM" ] || export TERM=xterm-256color; command -v bash >/dev/null && exec bash; exec sh'
+_SHELL = 'export TERM="$1"; command -v bash >/dev/null && exec bash; exec sh'  # docker would say TERM=xterm: pass on our own
 
 
 def _env_args(p, specs):

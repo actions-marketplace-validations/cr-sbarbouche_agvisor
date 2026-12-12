@@ -722,14 +722,14 @@ class Sandbox:
         pidfile = f"/tmp/.agvisor_pty_{tid}"
         # `$$` is the shell that exec() turns into the command, so kill() finds it: docker makes it a session leader
         script = (f"{f'touch {_MARK} 2>/dev/null; ' if self.idle_ttl else ''}echo $$ > {pidfile}; "
-                  '[ -n "$TERM" ] || export TERM=xterm-256color; [ -z "$1" ] || exec sh -c "$1"; command -v bash >/dev/null && exec bash; exec sh')
+                  'export TERM="$2"; [ -z "$1" ] || exec sh -c "$1"; command -v bash >/dev/null && exec bash; exec sh')  # docker sets TERM=xterm itself
         master, slave = os.openpty()
         tmp = contextlib.ExitStack()  # holds the env file for as long as the terminal lives
         try:
             fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))  # the client reads its size from here
             opts = tmp.enter_context(_exec_opts(env, cwd))
             p = subprocess.Popen(["docker", *(["-H", self.host] if self.host else []), "exec", "-it", *opts, self.name,
-                                  "sh", "-c", script, "sh", cmd or ""],
+                                  "sh", "-c", script, "sh", cmd or "", (env or {}).get("TERM", "xterm-256color")],
                                  stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
         except BaseException:
             os.close(master)

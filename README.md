@@ -286,7 +286,7 @@ with sb.pty(size=(24, 80)) as t:              # a shell with a TTY; sb.pty("psql
     t.write("exit\n"); t.wait(timeout=10)               # the exit code; wait(on_output=...) streams what it prints meanwhile
 ```
 
-For what `exec()` can't do: a REPL, `psql`, `gdb`, `top`, a program that prompts or that acts differently without a terminal. `env` and `cwd` are `exec()`'s, `TERM` defaults to `xterm-256color`. `t.kill()` hangs up (HUP, what closing a terminal does; `force=True` = KILL) and the program inside goes with it. It needs the docker CLI on a Unix machine (your side is a pseudo-terminal) and it does not outlive your process: there is no reattaching. It has no time limit of its own: `lifetime` ends it, and `idle_ttl` counts opening it, not typing. From a shell, `agvisor shell NAME` opens one. `tests/test_gvisor_pty.py` runs this against real gVisor.
+For what `exec()` can't do: a REPL, `psql`, `gdb`, `top`, a program that prompts or that acts differently without a terminal. `env` and `cwd` are `exec()`'s, `TERM` defaults to `xterm-256color` (docker itself would say `xterm`). `t.kill()` hangs up (HUP, what closing a terminal does; `force=True` = KILL) and the program inside goes with it. It needs the docker CLI on a Unix machine (your side is a pseudo-terminal) and it does not outlive your process: there is no reattaching. It has no time limit of its own: `lifetime` ends it, and `idle_ttl` counts opening it, not typing. From a shell, `agvisor shell NAME` opens one. `tests/test_gvisor_pty.py` runs this against real gVisor.
 
 ### Reaching a server inside
 

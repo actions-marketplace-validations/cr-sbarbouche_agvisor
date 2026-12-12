@@ -3341,7 +3341,7 @@ def test_shell_cli():
             mock.patch("agvisor.cli.os.execvp", lambda f, argv: execs.append((f, argv))), contextlib.redirect_stdout(io.StringIO()):
         assert cli.main(["shell", "agvisor-a"]) == 0
         cli.main(["shell", "--host", "ssh://u@vm", "agvisor-a"])
-    assert execs[0][1][:5] == ["docker", "exec", "-it", "agvisor-a", "sh"] and "exec bash" in execs[0][1][-1]
+    assert execs[0][1][:5] == ["docker", "exec", "-it", "agvisor-a", "sh"] and "exec bash" in execs[0][1][-3] and execs[0][1][-1]
     assert execs[1][1][:4] == ["docker", "-H", "ssh://u@vm", "exec"]
 
 
@@ -3374,10 +3374,10 @@ def test_pty():
         FAKE = ['stty size; read l; echo "got:$l"; sleep 0.5; stty size; read m; exit 3']
         t = sb.pty(size=(30, 100), env={"A": "b"}, cwd="/x")
         argv = calls[0]
-        assert argv[:3] == ["docker", "exec", "-it"] and argv[-2:] == ["sh", ""] and "-w" in argv and argv[argv.index("-w") + 1] == "/x"
+        assert argv[:3] == ["docker", "exec", "-it"] and argv[-3:] == ["sh", "", "xterm-256color"] and "-w" in argv and argv[argv.index("-w") + 1] == "/x"
         envfile = next(a for a in argv if a.startswith("--env-file=")).split("=", 1)[1]
         assert argv[argv.index("agvisor-p") + 1:argv.index("agvisor-p") + 3] == ["sh", "-c"] and os.path.exists(envfile)
-        assert "echo $$ > /tmp/.agvisor_pty_" in argv[-3]  # its pid, for kill()
+        assert "echo $$ > /tmp/.agvisor_pty_" in argv[-4]  # its pid, for kill()
         until(t, b"30 100")  # the size we asked for, as the program sees it
         t.write("hello\n")
         until(t, b"got:hello")
@@ -3415,12 +3415,15 @@ def test_pty():
         except ValueError:
             pass
         t.close()
+        t = sb.pty(env={"TERM": "vt100"})  # an env of your own wins over the default
+        assert [c for c in calls if "-it" in c][-1][-1] == "vt100"
+        t.close()
     host = Sandbox(name="p", host="ssh://u@vm", idle_ttl=60)
     FAKE = ["true"]
     with mock.patch("agvisor.sandbox.subprocess.Popen", popen):
         host.pty().close()
     argv = [c for c in calls if "-it" in c][-1]  # (a kill()'s own exec goes through Popen too: subprocess.run is built on it)
-    assert argv[:4] == ["docker", "-H", "ssh://u@vm", "exec"] and "touch /tmp/.agvisor_active" in argv[-3]
+    assert argv[:4] == ["docker", "-H", "ssh://u@vm", "exec"] and "touch /tmp/.agvisor_active" in argv[-4]
 
 
 def test_skill_frontmatter_is_strict_yaml():
