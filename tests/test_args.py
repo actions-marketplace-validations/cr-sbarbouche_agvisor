@@ -1899,8 +1899,8 @@ def test_egress_proxy_idle():
 
     closed = asyncio.Event()
 
-    async def origin(r, w):  # a download: five bytes 0.1 s apart, then silence with the connection left open
-        for _ in range(5):
+    async def origin(r, w):  # a download: twelve bytes 0.1 s apart, then silence with the connection left open
+        for _ in range(12):
             w.write(b"x")
             await w.drain()
             await asyncio.sleep(0.1)
@@ -1917,13 +1917,14 @@ def test_egress_proxy_idle():
         t0 = time.monotonic()
         body = await asyncio.wait_for(r.read(), 10)  # until the proxy ends it
         took = time.monotonic() - t0
-        # the client sent nothing for the whole 0.5 s of the download, longer than _IDLE: only quiet in BOTH directions counts
-        assert body == b"xxxxx", body
-        assert 0.7 < took < 3, took  # and then the silence ended it, about _IDLE later
-        await asyncio.wait_for(closed.wait(), 3)  # the upstream side was closed too
+        # the client sent nothing for the whole 1.2 s of the download, longer than _IDLE: only quiet in BOTH directions counts.
+        # _IDLE is eight times the gap between bytes, so a busy machine pausing the test for a few hundred ms doesn't end it early
+        assert body == b"x" * 12, body
+        assert 1.6 < took < 6, took  # and then the silence ended it, about _IDLE later
+        await asyncio.wait_for(closed.wait(), 5)  # the upstream side was closed too
         w.close()
 
-    with mock.patch.object(p, "_IDLE", 0.3), contextlib.redirect_stdout(io.StringIO()):
+    with mock.patch.object(p, "_IDLE", 0.8), contextlib.redirect_stdout(io.StringIO()):
         asyncio.run(main())
 
 
