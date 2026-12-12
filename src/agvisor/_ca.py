@@ -30,9 +30,9 @@ def make(hosts):
              .not_valid_after(window["not_valid_after"]))
         for ext, critical in extensions:
             b = b.add_extension(ext, critical)
-        return b.sign(signer, hashes.SHA256())
+        return b.sign(signer, hashes.SHA384())
 
-    ca_key, leaf_key = ec.generate_private_key(ec.SECP256R1()), ec.generate_private_key(ec.SECP256R1())
+    ca_key, leaf_key = ec.generate_private_key(ec.SECP384R1()), ec.generate_private_key(ec.SECP384R1())
     ca = build(name("agvisor egress CA"), name("agvisor egress CA"), ca_key, ca_key, [
         (x509.BasicConstraints(ca=True, path_length=0), True),
         (x509.KeyUsage(digital_signature=True, key_cert_sign=True, crl_sign=False, content_commitment=False, key_encipherment=False,
