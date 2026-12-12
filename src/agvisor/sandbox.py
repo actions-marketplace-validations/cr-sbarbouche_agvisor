@@ -10,7 +10,10 @@ import os
 import posixpath
 import re
 import secrets
+import select
 import shlex
+import signal
+import struct
 import subprocess
 import tarfile
 import tempfile
@@ -239,6 +242,97 @@ class Job:
                               timeout=self.sandbox._short())
         if r.returncode == 2:
             raise LookupError(f"no job {self.id} in {self.sandbox.name}")
+
+
+class Pty:
+    """An interactive terminal in a sandbox, from Sandbox.pty(): write() what you would type, read() what it prints (raw
+    bytes, escape codes included). It ends when its command does, is kill()ed, or the sandbox goes. `with sb.pty() as t:`
+    closes it. It is a `docker exec -it` on your side, so it does not outlive your process: there is no reattaching."""
+
+    def __init__(self, sandbox, id, proc, fd, tmp):
+        self.sandbox, self.id, self.returncode = sandbox, id, None
+        self._p, self._fd, self._tmp = proc, fd, tmp
+        self._pidfile = f"/tmp/.agvisor_pty_{id}"  # the shell's pid, for kill()
+
+    def write(self, data):
+        """Type `data` (str or bytes). A trailing "\\n" presses Enter; "\\x03" is Ctrl-C and "\\x04" Ctrl-D."""
+        data = data.encode() if isinstance(data, str) else bytes(data)
+        while data and self._fd is not None:
+            data = data[os.write(self._fd, data):]
+
+    def read(self, timeout=0, max_bytes=65536):
+        """What it printed since the last read, at most `max_bytes`, waiting up to `timeout` seconds for the first byte.
+        b"" = nothing yet, or it has ended (poll() says which)."""
+        if self._fd is None or not select.select([self._fd], [], [], timeout)[0]:
+            return b""
+        try:
+            return os.read(self._fd, max_bytes)
+        except OSError:  # Linux: EIO once the other end has closed and everything is read
+            return b""
+
+    def resize(self, rows, cols):
+        """Tell the program the window is now `rows` x `cols` characters."""
+        import fcntl, termios
+        if not all(type(n) is int and 0 < n < 65536 for n in (rows, cols)):
+            raise ValueError(f"rows and cols must be whole numbers from 1 to 65535, got {rows!r}, {cols!r}")
+        fcntl.ioctl(self._fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+        if self._p.poll() is None:
+            self._p.send_signal(signal.SIGWINCH)  # the docker client reads the new size and passes it on
+
+    def poll(self):
+        """The exit code of the command, or None while it runs."""
+        if self.returncode is None:
+            self.returncode = self._p.poll()
+            if self.returncode is not None:
+                self._tmp.close()
+        return self.returncode
+
+    def wait(self, timeout=None, on_output=None):
+        """Block until it ends and return the exit code; TimeoutError after `timeout` seconds (it keeps running).
+        `on_output(bytes)` gets what it prints meanwhile; without it the output is dropped, so a chatty program can't fill the terminal and stall."""
+        end = None if timeout is None else time.monotonic() + timeout
+        while True:
+            chunk = self.read(0.2)
+            if chunk and on_output:
+                on_output(chunk)
+            if not chunk and self.poll() is not None:
+                return self.returncode
+            if end is not None and time.monotonic() >= end:
+                raise TimeoutError("the terminal's command is still running")
+
+    def kill(self, force=False):
+        """Hang up on the command (HUP: what closing a terminal does; `force` = KILL, for one that ignores it) and wait
+        for it to end. Not an error if it already ended. If it ignores HUP it is left running in the sandbox, and only our
+        side is closed after 5 s."""
+        if self.poll() is None:
+            sig = "KILL" if force else "HUP"
+            try:
+                self.sandbox.exec(f"p=$(cat {self._pidfile} 2>/dev/null) && {{ kill -s {sig} -- -$p || kill -s {sig} $p; }} 2>/dev/null; "
+                                  f"rm -f {self._pidfile}; true", timeout=self.sandbox._short())
+            except SandboxGone:
+                pass  # nothing left to hang up on; our side ends by itself
+            try:
+                self._p.wait(5)
+            except subprocess.TimeoutExpired:
+                self._p.kill()
+                self._p.wait()
+            self.poll()
+
+    def close(self):
+        """kill() it if it still runs, and release the terminal. Safe to call twice."""
+        if self._fd is not None:
+            try:
+                self.kill()
+            finally:
+                os.close(self._fd)
+                self._fd = None
+                self._tmp.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
 
 
 class Sandbox:
@@ -684,6 +778,42 @@ class Sandbox:
         if type(port) is not int or not 0 < port < 65536:
             raise ValueError(f"port must be a whole number from 1 to 65535, got {port!r}")
         self.wait_for(f"grep -qE ':{port:04X} [0-9A-F:]+ 0A' /proc/net/tcp /proc/net/tcp6", timeout=timeout, interval=0.5)
+
+    def pty(self, cmd=None, *, size=(24, 80), env=None, cwd=None):
+        """An interactive terminal: a Pty running `cmd` (a shell command line; default `bash`, else `sh`) with a TTY, for
+        what exec() can't do: a REPL, `psql`, `gdb`, `top`, a program that asks questions or that behaves differently
+        without a terminal. `size` is (rows, cols); `env` and `cwd` are exec()'s; TERM defaults to xterm-256color.
+            with sb.pty() as t:
+                t.write("python3\\n"); t.write("print(6*7)\\n"); print(t.read(timeout=2).decode())
+        Needs the docker CLI on a Unix machine (your side is a pseudo-terminal). It has no time limit of its own: the
+        sandbox's lifetime ends it. idle_ttl counts opening it, not typing, so use lifetime for a sandbox you sit in."""
+        import fcntl, termios  # no Windows: only a terminal needs them
+        try:
+            rows, cols = size
+        except (TypeError, ValueError):
+            raise ValueError(f"size must be (rows, cols), got {size!r}") from None
+        if not all(type(n) is int and 0 < n < 65536 for n in (rows, cols)) or not (cmd is None or isinstance(cmd, str)):
+            raise ValueError(f"size must be (rows, cols), whole numbers from 1 to 65535, and cmd text: got {size!r}, {cmd!r}")
+        tid = uuid.uuid4().hex[:12]
+        pidfile = f"/tmp/.agvisor_pty_{tid}"
+        # `$$` is the shell that exec() turns into the command, so kill() finds it: docker makes it a session leader
+        script = (f"{f'touch {_MARK} 2>/dev/null; ' if self.idle_ttl else ''}echo $$ > {pidfile}; "
+                  'export TERM="$2"; [ -z "$1" ] || exec sh -c "$1"; command -v bash >/dev/null && exec bash; exec sh')  # docker sets TERM=xterm itself
+        master, slave = os.openpty()
+        tmp = contextlib.ExitStack()  # holds the env file for as long as the terminal lives
+        try:
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))  # the client reads its size from here
+            opts = tmp.enter_context(_exec_opts(env, cwd))
+            p = subprocess.Popen(["docker", *(["-H", self.host] if self.host else []), "exec", "-it", *opts, self.name,
+                                  "sh", "-c", script, "sh", cmd or "", (env or {}).get("TERM", "xterm-256color")],
+                                 stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
+        except BaseException:
+            os.close(master)
+            tmp.close()
+            raise
+        finally:
+            os.close(slave)
+        return Pty(self, tid, p, master, tmp)
 
     def python(self, code, *, timeout=60, restart=False, max_bytes=30_000, context=None):
         """Run Python `code` in a session that keeps variables, imports and functions between calls, like notebook cells:

@@ -1,4 +1,4 @@
-"""agvisor ls | rm | prune | exec | put | get | pause | resume | renew | allow | deny | egress | run: look at, clean up, poke, feed and park the sandboxes on a docker host, or run one command in a fresh one."""
+"""agvisor ls | rm | prune | exec | shell | put | get | pause | resume | renew | allow | deny | egress | run: look at, clean up, poke, feed and park the sandboxes on a docker host, or run one command in a fresh one."""
 import argparse
 import os
 import shlex
@@ -31,6 +31,7 @@ def main(argv=None):
     ex.add_argument("--timeout", type=int, default=120)
     ex.add_argument("--env", action="append", default=[], metavar="NAME[=VALUE]", help="a variable for this command, repeatable; without =VALUE it is taken from your own environment")
     ex.add_argument("--cwd", help="absolute directory to start in")
+    sub.add_parser("shell", parents=[common], help="open an interactive terminal in a running sandbox (bash, else sh; Ctrl-D leaves)").add_argument("name")
     put = sub.add_parser("put", parents=[common], help="copy a local file or directory into a running sandbox")
     put.add_argument("name")
     put.add_argument("local")
@@ -130,6 +131,8 @@ def main(argv=None):
         elif a.cmd == "egress":
             print(*(sb.egress_denied() if a.denied else sb.egress_seen() if a.seen else sb.egress_rules()), sep="\n")
             return 0
+        elif a.cmd == "shell":  # ponytail: hands the terminal to docker; a Pty is for code that drives one
+            os.execvp("docker", ["docker", *(["-H", a.host] if a.host else []), "exec", "-it", sb.name, "sh", "-c", _SHELL, "sh", os.environ.get("TERM") or "xterm-256color"])
         elif a.cmd == "pause":
             sb.pause()
         elif a.cmd == "resume":
@@ -143,6 +146,9 @@ def main(argv=None):
         p.error(str(e))
     print("done")
     return 0
+
+
+_SHELL = 'export TERM="$1"; command -v bash >/dev/null && exec bash; exec sh'  # docker would say TERM=xterm: pass on our own
 
 
 def _env_args(p, specs):

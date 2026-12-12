@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
@@ -3578,6 +3579,99 @@ def test_wait_for():
             raise AssertionError("accepted a bad argument")
 
 
+def test_shell_cli():
+    from agvisor import cli
+
+    execs = []
+    with mock.patch("agvisor.cli.list_sandboxes", lambda *a, **kw: [_running(Sandbox(name="a"))]), \
+            mock.patch("agvisor.cli.os.execvp", lambda f, argv: execs.append((f, argv))), contextlib.redirect_stdout(io.StringIO()):
+        assert cli.main(["shell", "agvisor-a"]) == 0
+        cli.main(["shell", "--host", "ssh://u@vm", "agvisor-a"])
+    assert execs[0][1][:5] == ["docker", "exec", "-it", "agvisor-a", "sh"] and "exec bash" in execs[0][1][-3] and execs[0][1][-1]
+    assert execs[1][1][:4] == ["docker", "-H", "ssh://u@vm", "exec"]
+
+
+def test_pty():
+    """Sandbox.pty() against a local `sh` standing in for the docker client: a real pseudo-terminal, no docker."""
+    real = subprocess.Popen
+    procs, calls = [], []
+
+    def popen(cmd, **kw):
+        calls.append(cmd)
+        procs.append(real(["sh", "-c", FAKE[0]], **kw))
+        return procs[-1]
+
+    dcalls, run = fake_docker()
+
+    def fake_run(cmd, **kw):
+        if cmd[1] == "exec" and "kill -s HUP" in cmd[-1]:
+            procs[-1].terminate()  # what the signal sent inside would do to the command
+        return run(cmd, **kw)
+
+    def until(t, want, secs=10):
+        buf, end = b"", time.monotonic() + secs
+        while want not in buf and time.monotonic() < end:
+            buf += t.read(0.2)
+        assert want in buf, buf
+        return buf
+
+    sb = Sandbox(name="p")
+    with mock.patch("agvisor.sandbox.subprocess.Popen", popen), mock.patch("agvisor.sandbox.subprocess.run", fake_run):
+        FAKE = ['stty size; read l; echo "got:$l"; sleep 0.5; stty size; read m; exit 3']
+        t = sb.pty(size=(30, 100), env={"A": "b"}, cwd="/x")
+        argv = calls[0]
+        assert argv[:3] == ["docker", "exec", "-it"] and argv[-3:] == ["sh", "", "xterm-256color"] and "-w" in argv and argv[argv.index("-w") + 1] == "/x"
+        envfile = next(a for a in argv if a.startswith("--env-file=")).split("=", 1)[1]
+        assert argv[argv.index("agvisor-p") + 1:argv.index("agvisor-p") + 3] == ["sh", "-c"] and os.path.exists(envfile)
+        assert "echo $$ > /tmp/.agvisor_pty_" in argv[-4]  # its pid, for kill()
+        until(t, b"30 100")  # the size we asked for, as the program sees it
+        t.write("hello\n")
+        until(t, b"got:hello")
+        t.resize(40, 120)
+        until(t, b"40 120")
+        t.write("x\n")
+        seen = []
+        assert t.wait(timeout=10, on_output=seen.append) == 3 and t.poll() == 3
+        assert not os.path.exists(envfile)  # the env file goes with the command
+        t.close(); t.close()
+        assert t._fd is None
+
+        FAKE = ["sleep 60"]  # kill(): hangs up inside, then our side ends
+        t = sb.pty(size=(24, 80))
+        assert t.poll() is None
+        try:
+            t.wait(timeout=0.3)
+            raise AssertionError("wait() returned for a running command")
+        except TimeoutError:
+            pass
+        t.close()
+        kill = next(c for c in dcalls if c[1] == "exec" and "kill -s HUP" in c[-1])
+        assert t.id in kill[-1] and "-- -$p" in kill[-1] and t.poll() is not None
+
+        for bad in ({"size": (0, 80)}, {"size": (24,)}, {"size": (24, "80")}, {"size": 24}, {"cmd": 7}, {"cwd": "rel"}):
+            try:
+                sb.pty(**bad)
+            except ValueError:
+                continue
+            raise AssertionError(f"accepted {bad}")
+        t = sb.pty()
+        try:
+            t.resize(0, 5)
+            raise AssertionError("accepted rows=0")
+        except ValueError:
+            pass
+        t.close()
+        t = sb.pty(env={"TERM": "vt100"})  # an env of your own wins over the default
+        assert [c for c in calls if "-it" in c][-1][-1] == "vt100"
+        t.close()
+    host = Sandbox(name="p", host="ssh://u@vm", idle_ttl=60)
+    FAKE = ["true"]
+    with mock.patch("agvisor.sandbox.subprocess.Popen", popen):
+        host.pty().close()
+    argv = [c for c in calls if "-it" in c][-1]  # (a kill()'s own exec goes through Popen too: subprocess.run is built on it)
+    assert argv[:4] == ["docker", "-H", "ssh://u@vm", "exec"] and "touch /tmp/.agvisor_active" in argv[-4]
+
+
 def test_skill_frontmatter_is_strict_yaml():
     # Claude Code and OpenCode forgive a bare `: ` inside a value; VS Code's strict YAML parser rejects the skill
     path = Path(__file__).parent.parent / ".claude/skills/agvisor/SKILL.md"
@@ -3656,5 +3750,7 @@ if __name__ == "__main__":
     test_metadata()
     test_auto_resume()
     test_wait_for()
+    test_pty()
+    test_shell_cli()
     test_skill_frontmatter_is_strict_yaml()
     print("ok")
