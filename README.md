@@ -449,6 +449,7 @@ Settings are environment variables, so the agent can't pick its own image, netwo
 | `AGVISOR_ENV` | unset. Environment variables for the sandbox as JSON: `{"MODE": "ci"}` ([`env=`](#use)). The sandbox holds them: for a credential it should only use, `AGVISOR_INJECT` |
 | `AGVISOR_MOUNTS` | unset. `HOST_DIR:/DEST[,HOST_DIR:/DEST...]`: directories of the docker host shown to the sandbox read-only, e.g. `/data/models:/models` ([`mounts=`](#showing-a-host-directory-read-only)). Nothing is copied, and the agent can't change them |
 | `AGVISOR_LOG` | unset. A file that gets one JSON line for every tool call the agent makes, see [Audit log](#audit-log) |
+| `AGVISOR_MAX_CALLS` | unset. The most tool calls this server process runs (a failed call counts). The next one is an error that tells the agent to ask you; only restarting the server with a higher number lifts it. A stop for an agent stuck in a loop, not a meter: the count starts again with each server process. Refusals are in the audit log, and `max_calls` is in its `server_start` line |
 | `AGVISOR_IMAGE` | `ubuntu:24.04` |
 | `AGVISOR_CPUS` / `AGVISOR_MEMORY` | `2` / `2g` |
 | `AGVISOR_IDLE_TTL` / `AGVISOR_LIFETIME` | `600` / `3600` seconds |

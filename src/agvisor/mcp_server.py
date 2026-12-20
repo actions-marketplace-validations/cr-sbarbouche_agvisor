@@ -17,6 +17,8 @@ AGVISOR_MOUNTS (unset): HOST_DIR:/DEST[,HOST_DIR:/DEST...], directories of the d
 (create_sandbox(mounts=)), e.g. "/data/models:/models". Nothing is copied, and the agent can't change them.
 AGVISOR_LOG (unset): a file that gets one JSON line for every tool call the agent makes (what it asked, what came back, how long it
 took) and one when the server starts (its configuration, without secret values). Append-only, created readable by you alone, never rotated.
+AGVISOR_MAX_CALLS (unset): the most tool calls this server process will run (a failed call counts). The next one is an error the agent
+can't take for a result; only you can raise the cap, by restarting the server. A stop for a looping agent, not a meter.
 AGVISOR_PORTS (unset): comma-separated container ports to reach from your machine, e.g. "8000,3000" (create_sandbox(ports=));
 the agent learns the address from the port tool. Needs AGVISOR_NETWORK=bridge or isolated, and no AGVISOR_EGRESS/AGVISOR_INJECT.
 AGVISOR_NAME (unset) makes the sandbox a named one: /workspace is kept in a docker volume, and the snapshot tools
@@ -49,6 +51,8 @@ _LOG_STR = 2000  # AGVISOR_LOG: characters kept of one argument (a file's conten
 _LOG_OUT = 300  # ... and of what came back
 _log_lock = threading.Lock()
 _log_failed = False  # say once that the log can't be written, not on every call
+_calls = 0  # AGVISOR_MAX_CALLS: tool calls run so far by this process
+_calls_lock = threading.Lock()
 
 
 def _env(key, default=None):
@@ -90,6 +94,39 @@ def _check_log():
             raise SystemExit(f"AGVISOR_LOG: cannot write {path}: {e}") from None
 
 
+def _max_calls():
+    """AGVISOR_MAX_CALLS as an int >= 1, or None (unset: no cap). Checked when the server starts, not on the agent's first call."""
+    raw = _env("MAX_CALLS")
+    if raw is None:
+        return None
+    try:
+        n = int(raw)
+    except ValueError:
+        n = 0
+    if n < 1:
+        raise SystemExit(f"AGVISOR_MAX_CALLS must be a whole number >= 1, got {raw!r}")
+    return n
+
+
+def _budgeted(fn):
+    """`fn` as a tool that stops after AGVISOR_MAX_CALLS calls in this process: a call that fails counts, and the one past the cap
+    is a ToolError, so the agent can't take the refusal for a result. Without AGVISOR_MAX_CALLS it is `fn` itself, called directly."""
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kw):
+        global _calls
+        cap = _max_calls()
+        if cap:
+            with _calls_lock:
+                if _calls >= cap:
+                    from mcp.server.mcpserver.exceptions import ToolError  # unlike any other exception, its message reaches the agent
+                    raise ToolError(f"agvisor: the budget of {cap} tool calls is used up. Tell the user: only they can raise AGVISOR_MAX_CALLS.")
+                _calls += 1
+        return fn(*args, **kw)
+
+    return wrapper
+
+
 def _audited(fn):
     """`fn` as a tool that also writes its call to AGVISOR_LOG: tool, arguments (strings cut at _LOG_STR), the sandbox's name,
     how long it took, and either what came back (cut at _LOG_OUT, with the exit code when the output ends in one) or the
@@ -127,7 +164,7 @@ def _config():
             "inject_hosts": sorted(inject) if inject else None, "env_names": sorted(env) if env else None,
             "mounts": mounts, "put_dir": _env("PUT_DIR"), "ports": _ports(), "name": _env("NAME"),
             "cpus": float(_env("CPUS", 2)), "memory": _env("MEMORY", "2g"), "idle_ttl": int(_env("IDLE_TTL", 600)),
-            "lifetime": int(_env("LIFETIME", 3600)), "hardened": _hardened(), "pid": os.getpid()}
+            "lifetime": int(_env("LIFETIME", 3600)), "hardened": _hardened(), "max_calls": _max_calls(), "pid": os.getpid()}
 
 
 def _hardened():
@@ -493,6 +530,7 @@ def main():
     _envvars()
     _mounts()
     _ports()
+    _max_calls()
     _check_log()
     try:
         from mcp.server.mcpserver import MCPServer  # mcp 2.x: v1's FastMCP was renamed
@@ -500,7 +538,7 @@ def main():
         raise SystemExit("agvisor-mcp needs the mcp extra (mcp>=2): pip install 'agvisor[mcp]'")
     app = MCPServer("agvisor")
     for fn in _tools():
-        app.tool()(_audited(fn))
+        app.tool()(_audited(_budgeted(fn)))  # the log wraps the budget, so a refusal is a logged error
     _log({"event": "server_start", "config": _config(), "tools": [fn.__name__ for fn in _tools()]})
     atexit.register(reset)  # ponytail: skipped on SIGKILL; idle_ttl/lifetime delete the container anyway
     app.run()  # stdio
