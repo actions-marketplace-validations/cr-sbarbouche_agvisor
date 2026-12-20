@@ -54,6 +54,20 @@ export const pages: Page[] = [
     blurb: 'What each release added, and what was checked on real gVisor.',
     readme: '#readme',
     body: [
+      { h: '0.3.1' },
+      { p: '*December 20, 2026.* A command that checks the host, a cap on tool calls, and a lost command that is no longer mistaken for a failed one.' },
+      {
+        ul: [
+          '**`agvisor doctor`.** Starts throwaway sandboxes and checks from inside them that gVisor is the runtime, `network="none"` reaches nothing, a mounted file is read-only, the disk and memory caps stop a writer, and `egress=` refuses an unlisted host. One `ok`, `FAIL` or `skip` line each, exit code 1 on a failure. `--host ssh://user@vm` checks a remote host.',
+          '**`AGVISOR_MAX_CALLS`.** The most tool calls an MCP server process runs. The next one is an error that tells the agent to ask you. It stops an agent stuck in a loop; it is not a meter.',
+          '**A container removed mid-command is `SandboxGone`.** docker reports it as exit 137 with no message. `exec()` now asks docker whether the container still runs and raises `SandboxGone` with `lost_command=True` if it does not. A command killed inside a live container is still a result.',
+        ],
+      },
+      {
+        code: "$ agvisor doctor\nok    docker runtime runsc: registered in docker 29.4.2\nok    gVisor, not plain runc: Starting gVisor...\nok    network=none: no way out\nok    mounts=: read-only\nok    Limits(disk=): the root filesystem is capped: stopped at 50m\nok    Limits(memory=): going over it ends the sandbox, not the host: killed at 128m\nok    egress=: only the listed hosts",
+        file: 'terminal',
+      },
+      { note: 'Checked on real gVisor (GitHub’s Ubuntu runner): the output above is from that run, and the same test run with `--runtime runc` fails the gVisor check. The lost-command case has a real-gVisor test too. `AGVISOR_MAX_CALLS` is tested through the real mcp library without docker. Not run: `doctor` over `host="ssh://..."`.' },
       { h: '0.3.0' },
       { p: '*December 12, 2026.* A real terminal inside the sandbox, forks from the present, and a way to find and revive sandboxes.' },
       {
@@ -665,7 +679,7 @@ token = sb.desktop_token(bytes.fromhex(os.environ["AGVISOR_KEY"]), ttl=60)  # se
       { p: 'The action installs `runsc` on a GitHub-hosted `ubuntu-latest` runner, copies the job’s files into `/workspace`, runs your script there and fails the step with the script’s exit code.' },
       {
         code: `- uses: actions/checkout@v7
-- uses: cr-sbarbouche/agvisor@v0.3.0
+- uses: cr-sbarbouche/agvisor@v0.3.1
   env:
     ANTHROPIC_KEY: \${{ secrets.ANTHROPIC_API_KEY }}
   with:
@@ -700,12 +714,12 @@ token = sb.desktop_token(bytes.fromhex(os.environ["AGVISOR_KEY"]), ttl=60)  # se
     runs-on: [self-hosted, gvisor]
     steps:
       - uses: actions/checkout@v7
-      - uses: cr-sbarbouche/agvisor@v0.3.0
+      - uses: cr-sbarbouche/agvisor@v0.3.1
         with: {image: "python:3.12-slim", run: "python agent.py"}`,
         file: '.github/workflows/agent.yml',
       },
       { p: 'Or drive the machine over ssh from a disposable runner with `host:`, so only the sandbox runs on your VM:' },
-      { code: '- uses: cr-sbarbouche/agvisor@v0.3.0\n  with: {host: "ssh://ci@vm.example.com", image: "python:3.12-slim", run: "python agent.py"}', file: '.github/workflows/agent.yml' },
+      { code: '- uses: cr-sbarbouche/agvisor@v0.3.1\n  with: {host: "ssh://ci@vm.example.com", image: "python:3.12-slim", run: "python agent.py"}', file: '.github/workflows/agent.yml' },
       { note: 'Whoever holds that ssh key can run docker on the VM, which is root there. Give it a VM of its own and a key used for nothing else, and keep ssh off the open internet. On a persistent self-hosted runner, don’t take pull requests from forks.', warn: true },
     ],
   },

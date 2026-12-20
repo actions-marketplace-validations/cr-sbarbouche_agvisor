@@ -69,8 +69,7 @@ try:
     t.join(120)
     assert not t.is_alive() and len(got) == 1, got
     print("a container removed under a running exec():", repr(got[0]) if isinstance(got[0], Exception) else (got[0].returncode, got[0].stderr[-150:]))
-    # docker reports it as SandboxGone (lost_command) or as a plain non-zero exit: either way the command ran once and failed
-    assert (got[0].lost_command if isinstance(got[0], SandboxGone) else got[0].returncode != 0), got
+    assert isinstance(got[0], SandboxGone) and got[0].lost_command, got  # docker's exit 137 and empty message: found out by asking it
     assert r.exec("cat runs").stdout.split() == ["run"]  # once: the next call restarted the sandbox, and only looked
     r.stop()  # stop() is final
     try:

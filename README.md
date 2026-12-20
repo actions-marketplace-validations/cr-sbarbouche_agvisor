@@ -49,6 +49,20 @@ The image is ~8 GB and the build takes ~30 min on 2 vCPUs (checked on a 2 vCPU /
 
 **Host firewall:** if yours drops traffic from `docker0` (e.g. `INPUT -i docker0 -j DROP`, a common way to keep sandboxes away from the host), the gateway can't reach a desktop on the default bridge: guacd hangs without an error. Create a network for desktops (`docker network create desktops`) and pass `network="desktops"`. Your egress rules don't apply to it, so don't run untrusted code there.
 
+**Check the host:** `agvisor doctor [--host ssh://user@vm] [--image python:3.12-slim] [--runtime runsc]` starts throwaway sandboxes (they expire by themselves) and checks from inside them what agvisor promises. One line each, `ok`, `FAIL` or `skip`, and exit code 1 if anything failed:
+
+```
+ok    docker runtime runsc: registered in docker 27.3.1
+ok    gVisor, not plain runc: Starting gVisor...
+ok    network=none: no way out
+ok    mounts=: read-only
+ok    Limits(disk=): the root filesystem is capped: stopped at 50m
+ok    Limits(memory=): going over it ends the sandbox, not the host: killed at 128m
+ok    egress=: only the listed hosts
+```
+
+It checks that dmesg inside says gVisor (a runtime that is really runc would not), that `network="none"` reaches nothing, that a mounted host file can't be written, that the disk and memory caps stop a writer (an old runsc ignores the disk annotation), and that an `egress=` sandbox reaches its listed host and neither another one nor `1.1.1.1` directly. The egress check needs python3 in the image and internet on the docker host, else it is skipped; the image must be Debian/Ubuntu-based. `tests/test_gvisor_doctor.py` runs it against real gVisor, and against plain runc, where it must fail.
+
 ## Use
 
 ```python
@@ -93,7 +107,7 @@ sb.stop()                                      # without `with`, you stop it you
 
 Under gVisor, the limits behave differently from plain docker (checked on real `runsc`):
 - `pids` budgets the sandbox runtime's *host threads*, not guest processes: an idle sandbox already uses ~35. Keep the default (512): at 64–128, a fork storm made `fork` fail with `Out of memory` and, pushed harder, killed the sandbox.
-- Going over `memory` or `pids` kills the **whole sandbox**, not one process, and the host doesn't notice. Afterwards `exec()` raises `SandboxGone` (it also does once `lifetime` or `idle_ttl` has deleted the container), so a dead sandbox isn't mistaken for a failed command: it recognises docker's and runsc's error text and only looks at exit codes 1 and 128. Call `create_sandbox(name=...)` again: it starts a fresh container on the same `/workspace` volume.
+- Going over `memory` or `pids` kills the **whole sandbox**, not one process, and the host doesn't notice. Afterwards `exec()` raises `SandboxGone` (it also does once `lifetime` or `idle_ttl` has deleted the container), so a dead sandbox isn't mistaken for a failed command: it recognises docker's and runsc's error text and only looks at exit codes 1 and 128. A container removed while a command runs comes back as exit 137 and no message; since 137 is also a command killed inside, agvisor asks docker whether the container still runs and raises `SandboxGone` with `lost_command=True` if not. Call `create_sandbox(name=...)` again: it starts a fresh container on the same `/workspace` volume.
 - `disk` caps the **root filesystem** (runsc's `overlay2` annotation, checked on release-20261026.0): past it, writes fail with `No space left on device` and the sandbox keeps running. Whole number + `k/m/g/t`: `1.5g` and `2gb` are rejected. It does **not** cover `/tmp`, which gVisor backs with RAM (counted in `memory`), nor the `/workspace` volume of a named sandbox: that has its own cap, `workspace` (below), which is off by default, and without it a runaway agent can fill the host's disk through the volume. `tests/test_gvisor_disk.py` checks the `disk` cap against real gVisor.
 - `workspace` caps the data volume of a named sandbox (`/workspace`; the home for `gui=True`), as an xfs project quota that docker sets on the volume (`docker volume create --opt size=`): past it, writes fail with `No space left on device`, and the sandbox keeps running. Same syntax as `disk`. It needs the host setup under [Host setup](#host-setup-linux-vm-or-server); on a host without it `create_sandbox` raises. Like the owner, the cap belongs to the volume and is fixed when it is created: asking for a different one later raises `ValueError` (`delete()` the sandbox first, which erases its files), and a volume made without a cap can't be capped afterwards. Asking for no cap on a capped volume leaves the cap. A snapshot is a second volume with no cap of its own (at most as big as the capped volume it copies). `tests/test_gvisor_workspace.py` checks it against real gVisor on xfs.
 - Inside, `uname -r` reports `4.19.0-gvisor` and `/sys/fs/cgroup` and `/sys/class/net` don't exist (use `/proc/net/dev`).
@@ -435,6 +449,7 @@ Settings are environment variables, so the agent can't pick its own image, netwo
 | `AGVISOR_ENV` | unset. Environment variables for the sandbox as JSON: `{"MODE": "ci"}` ([`env=`](#use)). The sandbox holds them: for a credential it should only use, `AGVISOR_INJECT` |
 | `AGVISOR_MOUNTS` | unset. `HOST_DIR:/DEST[,HOST_DIR:/DEST...]`: directories of the docker host shown to the sandbox read-only, e.g. `/data/models:/models` ([`mounts=`](#showing-a-host-directory-read-only)). Nothing is copied, and the agent can't change them |
 | `AGVISOR_LOG` | unset. A file that gets one JSON line for every tool call the agent makes, see [Audit log](#audit-log) |
+| `AGVISOR_MAX_CALLS` | unset. The most tool calls this server process runs (a failed call counts). The next one is an error that tells the agent to ask you; only restarting the server with a higher number lifts it. A stop for an agent stuck in a loop, not a meter: the count starts again with each server process. Refusals are in the audit log, and `max_calls` is in its `server_start` line |
 | `AGVISOR_IMAGE` | `ubuntu:24.04` |
 | `AGVISOR_CPUS` / `AGVISOR_MEMORY` | `2` / `2g` |
 | `AGVISOR_IDLE_TTL` / `AGVISOR_LIFETIME` | `600` / `3600` seconds |
@@ -524,7 +539,7 @@ Run an agent, a test suite or any untrusted step in a gVisor sandbox on a GitHub
 
 ```yaml
 - uses: actions/checkout@v7
-- uses: cr-sbarbouche/agvisor@v0.3.0
+- uses: cr-sbarbouche/agvisor@v0.3.1
   env:
     ANTHROPIC_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
   with:
@@ -562,7 +577,7 @@ jobs:
     runs-on: [self-hosted, gvisor]
     steps:
       - uses: actions/checkout@v7
-      - uses: cr-sbarbouche/agvisor@v0.3.0
+      - uses: cr-sbarbouche/agvisor@v0.3.1
         with: {image: "python:3.12-slim", run: "python agent.py"}
 ```
 
@@ -578,7 +593,7 @@ The `runsc` install step is skipped when docker already has the runtime. The run
           echo "$SSH_KEY" > ~/.ssh/id_ed25519 && chmod 600 ~/.ssh/id_ed25519
           echo "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
         env: {SSH_KEY: "${{ secrets.VM_SSH_KEY }}", SSH_KNOWN_HOSTS: "${{ vars.VM_KNOWN_HOSTS }}"}
-      - uses: cr-sbarbouche/agvisor@v0.3.0
+      - uses: cr-sbarbouche/agvisor@v0.3.1
         with: {host: "ssh://ci@vm.example.com", image: "python:3.12-slim", run: "python agent.py"}
 ```
 
