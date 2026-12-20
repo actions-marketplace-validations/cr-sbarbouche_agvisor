@@ -3710,6 +3710,71 @@ def test_pty():
     assert argv[:4] == ["docker", "-H", "ssh://u@vm", "exec"] and "touch /tmp/.agvisor_active" in argv[-4]
 
 
+def test_doctor():
+    from agvisor import doctor
+
+    class Box:  # a sandbox that answers the way real gVisor does, unless `bad` names what it gets wrong
+        def __init__(self, bad, python):
+            self.bad, self.python = bad, python
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            pass
+
+        def exec(self, cmd, **_):
+            def r(rc=0, out="", err=""):
+                return subprocess.CompletedProcess(cmd, rc, out, err)
+            if cmd.startswith("dmesg"):
+                return r(0, "[    0.2] Linux version 6.8.0\n" if "gvisor" in self.bad else "[    0.000000] Starting gVisor...\n[    0.35] Reticulating splines...\n")
+            if "/dev/tcp" in cmd:
+                return r(0 if "network" in self.bad else 1)
+            if cmd.startswith("echo x >>"):
+                return r(0 if "mount" in self.bad else 1)
+            if "/var/tmp/big" in cmd:
+                return r(0 if "disk" in self.bad else 1, "No space left on device")
+            if "/tmp/big" in cmd:
+                if "memory" in self.bad:
+                    return r(0)
+                raise SandboxGone("agvisor-x is gone")
+            if cmd == "command -v python3":
+                return r(0 if self.python else 1)
+            if "example.org" in cmd:
+                return r(0, "200\n") if "egress" in self.bad else r(1, "", "urllib.error.HTTPError: HTTP Error 403: Forbidden")
+            if "example.com" in cmd:
+                return r(0, "200\n")
+            if "1.1.1.1" in cmd:
+                return r(1, "", "OSError: Network is unreachable")
+            raise AssertionError(f"unexpected {cmd!r}")
+
+    def check(bad=(), python=True, runtimes='{"runc": {}, "runsc": {}}'):
+        out = io.StringIO()
+        with mock.patch.object(doctor, "create_sandbox", lambda *a, **kw: Box(bad, python)), \
+             mock.patch.object(doctor.Sandbox, "_docker", lambda self, *a, **kw: subprocess.CompletedProcess(a, 0, runtimes + "|27.3.1\n", "")):
+            return doctor.run(out=out), out.getvalue()
+
+    ok, text = check()
+    assert ok and [l.split()[0] for l in text.splitlines()] == ["ok"] * 7, text
+    assert "Starting gVisor" in text and "registered in docker 27.3.1" in text
+    ok, text = check(bad={"gvisor", "network", "mount", "disk", "memory", "egress"})  # plain runc, say: every line says what is wrong
+    assert not ok and [l.split()[0] for l in text.splitlines()] == ["ok"] + ["FAIL"] * 6, text
+    assert "dmesg doesn't say gVisor" in text and "past a 50m cap" in text
+    ok, text = check(python=False)  # a check that can't be made here is skipped, not failed
+    assert ok and text.splitlines()[-1].startswith("skip  egress=") and "python3" in text, text
+    ok, text = check(runtimes='{"runc": {}}')  # nothing else is tried without the runtime
+    assert not ok and text.count("\n") == 1 and "no runtime 'runsc' (registered: runc)" in text, text
+    with mock.patch.object(doctor, "create_sandbox", side_effect=RuntimeError("pull access denied")), \
+         mock.patch.object(doctor.Sandbox, "_docker", lambda self, *a, **kw: subprocess.CompletedProcess(a, 0, '{"runsc": {}}|27\n', "")):
+        out = io.StringIO()
+        assert not doctor.run(out=out) and "FAIL  starting a sandbox: pull access denied" in out.getvalue()
+
+    from agvisor import cli
+    for good in (True, False):
+        with mock.patch.object(doctor, "run", lambda host, image, runtime: (host, image, runtime) == ("ssh://u@vm", "python:3.12-slim", "runsc-x") and good):
+            assert cli.main(["doctor", "--host", "ssh://u@vm", "--image", "python:3.12-slim", "--runtime", "runsc-x"]) == (0 if good else 1)
+
+
 def test_skill_frontmatter_is_strict_yaml():
     # Claude Code and OpenCode forgive a bare `: ` inside a value; VS Code's strict YAML parser rejects the skill
     path = Path(__file__).parent.parent / ".claude/skills/agvisor/SKILL.md"
@@ -3791,5 +3856,6 @@ if __name__ == "__main__":
     test_wait_for()
     test_pty()
     test_shell_cli()
+    test_doctor()
     test_skill_frontmatter_is_strict_yaml()
     print("ok")

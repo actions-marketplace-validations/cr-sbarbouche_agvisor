@@ -49,6 +49,20 @@ The image is ~8 GB and the build takes ~30 min on 2 vCPUs (checked on a 2 vCPU /
 
 **Host firewall:** if yours drops traffic from `docker0` (e.g. `INPUT -i docker0 -j DROP`, a common way to keep sandboxes away from the host), the gateway can't reach a desktop on the default bridge: guacd hangs without an error. Create a network for desktops (`docker network create desktops`) and pass `network="desktops"`. Your egress rules don't apply to it, so don't run untrusted code there.
 
+**Check the host:** `agvisor doctor [--host ssh://user@vm] [--image python:3.12-slim] [--runtime runsc]` starts throwaway sandboxes (they expire by themselves) and checks from inside them what agvisor promises. One line each, `ok`, `FAIL` or `skip`, and exit code 1 if anything failed:
+
+```
+ok    docker runtime runsc: registered in docker 27.3.1
+ok    gVisor, not plain runc: Starting gVisor...
+ok    network=none: no way out
+ok    mounts=: read-only
+ok    Limits(disk=): the root filesystem is capped: stopped at 50m
+ok    Limits(memory=): going over it ends the sandbox, not the host: killed at 128m
+ok    egress=: only the listed hosts
+```
+
+It checks that dmesg inside says gVisor (a runtime that is really runc would not), that `network="none"` reaches nothing, that a mounted host file can't be written, that the disk and memory caps stop a writer (an old runsc ignores the disk annotation), and that an `egress=` sandbox reaches its listed host and neither another one nor `1.1.1.1` directly. The egress check needs python3 in the image and internet on the docker host, else it is skipped; the image must be Debian/Ubuntu-based. `tests/test_gvisor_doctor.py` runs it against real gVisor, and against plain runc, where it must fail.
+
 ## Use
 
 ```python
