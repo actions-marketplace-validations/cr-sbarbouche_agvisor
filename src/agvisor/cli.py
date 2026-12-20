@@ -1,4 +1,4 @@
-"""agvisor ls | rm | prune | exec | shell | put | get | pause | resume | renew | allow | deny | egress | run: look at, clean up, poke, feed and park the sandboxes on a docker host, or run one command in a fresh one."""
+"""agvisor ls | rm | prune | exec | shell | put | get | pause | resume | renew | allow | deny | egress | run | doctor: look at, clean up, poke, feed and park the sandboxes on a docker host, or run one command in a fresh one."""
 import argparse
 import os
 import shlex
@@ -7,6 +7,7 @@ import tarfile
 from pathlib import Path
 from datetime import datetime, timezone
 
+from . import doctor
 from .limits import Limits
 from .sandbox import SandboxGone, create_sandbox, list_sandboxes, prune_egress
 
@@ -55,6 +56,10 @@ def main(argv=None):
     rn = sub.add_parser("renew", parents=[common], help="make a renewable sandbox expire SECONDS from now (create_sandbox(lifetime=, renewable=True))")
     rn.add_argument("name")
     rn.add_argument("seconds", type=int)
+    dr = sub.add_parser("doctor", help="check on a docker host, from inside throwaway sandboxes, that gVisor, network=none, mounts, limits and egress= hold")
+    dr.add_argument("--host", help="docker host, e.g. ssh://user@vm (default: local docker / $DOCKER_HOST)")
+    dr.add_argument("--image", help="a Debian/Ubuntu-based image (default ubuntu:24.04); the egress= check needs python3 in it")
+    dr.add_argument("--runtime", default="runsc", help="the docker runtime to check (default runsc)")
     r = sub.add_parser("run", help="make a sandbox, run one command in it, remove it: exits with the command's code (a CI step)")
     r.add_argument("image")
     r.add_argument("command", nargs="+", help="joined with spaces and run by `sh -c`; put it after --")
@@ -79,6 +84,8 @@ def main(argv=None):
 
     if a.cmd == "run":
         return _run(p, a)
+    if a.cmd == "doctor":
+        return 0 if doctor.run(a.host, a.image, a.runtime) else 1
     if a.cmd == "prune":
         prune_egress(a.host)
         return 0
