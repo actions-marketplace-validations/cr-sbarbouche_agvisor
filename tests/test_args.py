@@ -468,6 +468,43 @@ def test_exec_raises_when_the_sandbox_is_gone():
         assert sb.exec("ls").returncode == rc
 
 
+def test_exec_137_is_gone_only_when_the_container_is_not_running():
+    calls = []
+
+    def sandbox(inspect_rc, inspect_out, rc=137, **kw):
+        sb = Sandbox(**kw)
+
+        def fake(*a, **_):
+            calls.append(a[0])
+            if a[0] == "inspect":
+                return subprocess.CompletedProcess(a, inspect_rc, inspect_out, "")
+            return subprocess.CompletedProcess(a, rc, "", "")  # 137: what docker exec says when the container is removed under it
+
+        sb._docker = fake
+        sb._stream = lambda *a, **_: subprocess.CompletedProcess(a, rc, "", "")
+        return sb
+
+    for inspect_rc, out in [(0, "false\n"), (1, "")]:  # stopped, or removed: `inspect` has nothing to say
+        for kw in ({}, {"on_output": print}):
+            try:
+                sandbox(inspect_rc, out).exec("make", **kw)
+            except SandboxGone as e:
+                assert e.lost_command
+            else:
+                raise AssertionError(f"exit 137 of a container that is gone ({inspect_rc}, {out!r}, {kw}) was returned as a result")
+    r = sandbox(0, "true\n").exec("kill -9 $$")  # KILLed inside (an OOM kill): the container is fine, the command failed
+    assert r.returncode == 137
+    calls.clear()
+    assert sandbox(0, "false\n", rc=3).exec("exit 3").returncode == 3 and "inspect" not in calls  # only 137 costs a second docker call
+    calls.clear()
+    try:
+        sandbox(0, "false\n", name="p", auto_resume=True).exec("make")
+    except SandboxGone as e:
+        assert e.lost_command and "run" not in calls  # a command lost midway is never run again
+    else:
+        raise AssertionError("auto_resume re-ran a command lost midway")
+
+
 def test_exec_streams_output():
     r, w = os.pipe()
     first, got = threading.Event(), []
@@ -3707,6 +3744,7 @@ if __name__ == "__main__":
     test_workspace_cap()
     test_isolated_network()
     test_exec_raises_when_the_sandbox_is_gone()
+    test_exec_137_is_gone_only_when_the_container_is_not_running()
     test_exec_streams_output()
     test_put_and_get()
     test_egress_args()

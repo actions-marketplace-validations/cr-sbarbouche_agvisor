@@ -737,6 +737,12 @@ class Sandbox:
             raise err
         if r.returncode == 1 and "error response from daemon" in msg and "is paused" in msg:  # docker: "Container ... is paused, unpause the container before exec"
             raise SandboxPaused(f"{self.name} is paused: resume() it first")
+        # A container removed under a running exec comes back as 137 and an empty message (seen on real runsc). 137 is also a
+        # command KILLed inside (OOM, `kill -9`), so ask docker: only a container that is no longer running lost the command.
+        if r.returncode == 137 and self._docker("inspect", "-f", "{{.State.Running}}", self.name, check=False).stdout.strip() != "true":
+            err = SandboxGone(f"{self.name} is gone: the container ended while the command was running")
+            err.lost_command = True
+            raise err
         return r
 
     def _short(self):  # an exec() that only looks at files: well under idle_ttl, whatever it is
