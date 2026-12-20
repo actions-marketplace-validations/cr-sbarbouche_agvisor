@@ -54,6 +54,20 @@ export const pages: Page[] = [
     blurb: 'What each release added, and what was checked on real gVisor.',
     readme: '#readme',
     body: [
+      { h: '0.3.1' },
+      { p: '*December 20, 2026.* A command that checks the host, a cap on tool calls, and a lost command that is no longer mistaken for a failed one.' },
+      {
+        ul: [
+          '**`agvisor doctor`.** Starts throwaway sandboxes and checks from inside them that gVisor is the runtime, `network="none"` reaches nothing, a mounted file is read-only, the disk and memory caps stop a writer, and `egress=` refuses an unlisted host. One `ok`, `FAIL` or `skip` line each, exit code 1 on a failure. `--host ssh://user@vm` checks a remote host.',
+          '**`AGVISOR_MAX_CALLS`.** The most tool calls an MCP server process runs. The next one is an error that tells the agent to ask you. It stops an agent stuck in a loop; it is not a meter.',
+          '**A container removed mid-command is `SandboxGone`.** docker reports it as exit 137 with no message. `exec()` now asks docker whether the container still runs and raises `SandboxGone` with `lost_command=True` if it does not. A command killed inside a live container is still a result.',
+        ],
+      },
+      {
+        code: "$ agvisor doctor\nok    docker runtime runsc: registered in docker 29.4.2\nok    gVisor, not plain runc: Starting gVisor...\nok    network=none: no way out\nok    mounts=: read-only\nok    Limits(disk=): the root filesystem is capped: stopped at 50m\nok    Limits(memory=): going over it ends the sandbox, not the host: killed at 128m\nok    egress=: only the listed hosts",
+        file: 'terminal',
+      },
+      { note: 'Checked on real gVisor (GitHub’s Ubuntu runner): the output above is from that run, and the same test run with `--runtime runc` fails the gVisor check. The lost-command case has a real-gVisor test too. `AGVISOR_MAX_CALLS` is tested through the real mcp library without docker. Not run: `doctor` over `host="ssh://..."`.' },
       { h: '0.3.0' },
       { p: '*December 12, 2026.* A real terminal inside the sandbox, forks from the present, and a way to find and revive sandboxes.' },
       {
