@@ -19,6 +19,7 @@ from unittest import mock
 
 from mcp import Client
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 
 from agvisor import mcp_server as m
 
@@ -190,6 +191,63 @@ def test_config_and_tools(d):
         assert [f.__name__ for f in m._tools()] == base + ["port"]
 
 
+async def test_call_budget(d):
+    log = os.path.join(d, "budget.jsonl")
+    box = Box()
+    m._sb = None
+    app = MCPServer("t")
+    for fn in m._tools():
+        app.tool()(m._audited(m._budgeted(fn)))  # as main() registers them
+    with mock.patch.object(m, "create_sandbox", lambda *a, **kw: box), env(LOG=log, IDLE_TTL="600", MAX_CALLS="3"):
+        m._calls = 0
+        async with Client(app) as c:
+            assert not (await call(c, "run", command="a"))[1] and not (await call(c, "python", code="1 + 1"))[1]  # any tool counts
+            box.fail = True
+            logging.disable(logging.CRITICAL)
+            assert (await call(c, "run", command="b"))[1]  # a call that fails counts too
+            logging.disable(logging.NOTSET)
+            box.fail = False
+            for tool, args in (("run", {"command": "c"}), ("read_file", {"path": "/x"}), ("reset", {})):
+                out, err = await call(c, tool, **args)
+                assert err and "budget of 3 tool calls is used up" in out and "AGVISOR_MAX_CALLS" in out, (tool, out)  # an error, not a result
+            assert m._calls == 3  # refusals don't count
+    assert [l.get("tool") for l in map(json.loads, Path(log).read_text().splitlines())].count("run") == 3  # the refusals are in the log
+    last = json.loads(Path(log).read_text().splitlines()[-1])
+    assert last["tool"] == "reset" and "budget of 3" in last["error"], last
+
+    # threads: exactly `cap` calls get through
+    m._calls, done = 0, []
+    wrapped = m._budgeted(lambda: done.append(1))
+    with env(MAX_CALLS="50"):
+        def hammer():
+            for _ in range(20):
+                try:
+                    wrapped()
+                except ToolError:
+                    pass
+        ts = [threading.Thread(target=hammer) for _ in range(10)]
+        [t.start() for t in ts]
+        [t.join() for t in ts]
+    assert len(done) == 50 and m._calls == 50
+
+    # no cap: the function itself runs, and nothing is counted
+    m._calls = 0
+    with env(MAX_CALLS=""):
+        for _ in range(5):
+            wrapped()
+        assert m._calls == 0 and m._max_calls() is None and m._config()["max_calls"] is None
+    with env(MAX_CALLS="7"):
+        assert m._max_calls() == 7 and m._config()["max_calls"] == 7
+    for bad in ("0", "-1", "ten", "1.5"):
+        with env(MAX_CALLS=bad):
+            try:
+                m._max_calls()
+            except SystemExit as e:
+                assert "AGVISOR_MAX_CALLS" in str(e)
+            else:
+                raise AssertionError(f"accepted {bad!r}")
+
+
 with tempfile.TemporaryDirectory() as d:
     for k in [k for k in os.environ if k.startswith("AGVISOR_")]:
         os.environ.pop(k)
@@ -197,4 +255,5 @@ with tempfile.TemporaryDirectory() as d:
     test_log_basics(d)
     test_log_unwritable(d)
     test_config_and_tools(d)
+    asyncio.run(test_call_budget(d))
 print("ok")
